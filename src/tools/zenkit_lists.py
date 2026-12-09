@@ -117,14 +117,14 @@ async def zenkit_list_lists() -> list[dict[str, Any]]:
     return lists
 
 
-async def zenkit_get_list(list_id: int | str) -> dict[str, Any]:
+async def zenkit_get_list(list_id: int | str, refresh: bool = False) -> dict[str, Any]:
     """Return a single Zenkit list by id, shortId, or unique name."""
     async with ZenkitClient.from_env() as client:
-        schema = await load_schema(client, list_id)
-    return list_summary(schema)
+        schema = await load_schema(client, list_id, refresh=refresh)
+    return {**list_summary(schema), "cache": schema.cache_meta}
 
 
-async def zenkit_describe_list(list_id: int | str) -> dict[str, Any]:
+async def zenkit_describe_list(list_id: int | str, refresh: bool = False) -> dict[str, Any]:
     """Describe a list's columns, categories, stage options, and example field payloads.
 
     Use this before writing with column names. Every column reports its uuid, data type, and
@@ -132,7 +132,7 @@ async def zenkit_describe_list(list_id: int | str) -> dict[str, Any]:
     ids, and the Stage column reports its ordered stages.
     """
     async with ZenkitClient.from_env() as client:
-        schema = await load_schema(client, list_id)
+        schema = await load_schema(client, list_id, refresh=refresh)
 
     columns = []
     for column in schema.columns:
@@ -151,6 +151,7 @@ async def zenkit_describe_list(list_id: int | str) -> dict[str, Any]:
                         "archived": category.is_archived,
                     }
                     for category in column.categories
+                    if not category.is_archived
                 ],
             }
         )
@@ -172,13 +173,14 @@ async def zenkit_describe_list(list_id: int | str) -> dict[str, Any]:
             else None
         ),
         "example_fields": schema.example_fields(),
+        "cache": schema.cache_meta,
     }
 
 
-async def zenkit_list_columns(list_id: int | str) -> list[dict[str, Any]]:
+async def zenkit_list_columns(list_id: int | str, refresh: bool = False) -> list[dict[str, Any]]:
     """Return a list's columns (Zenkit elements), each with its id, name, and data type."""
     async with ZenkitClient.from_env() as client:
-        schema = await load_schema(client, list_id)
+        schema = await load_schema(client, list_id, refresh=refresh)
 
     return [
         {
@@ -188,7 +190,9 @@ async def zenkit_list_columns(list_id: int | str) -> list[dict[str, Any]]:
             "data_type": column.data_type,
             "resource_role": column.resource_role,
             "categories": [
-                {"id": category.id, "name": category.name} for category in column.categories
+                {"id": category.id, "name": category.name}
+                for category in column.categories
+                if not category.is_archived
             ],
         }
         for column in schema.columns

@@ -36,6 +36,7 @@ VERSION                          single source of truth for the project version
 src/server.py         create_server(), HTTP bearer auth, CLI + transports
 src/config.py         Settings/HttpAuthSettings.from_env() and URL validation
 src/zenkit_api.py     ZenkitClient: auth header, error mapping, pagination, bounded scans
+src/cache.py          async TTL/LRU schema and entry caches
 src/resolution.py     list/column/category/stage resolution and the validated filter DSL
 src/dates.py          relative dates, time zones, and local/UTC date forms
 src/workload.py       per-day workload bucketing
@@ -70,6 +71,8 @@ openspec/                        OpenSpec specs and in-flight changes
 - Load configuration per tool invocation (`Settings.from_env()`), not at import time, so clients and tests can change environment variables without re-importing.
 - Raise `fastmcp.exceptions.ToolError` with an actionable message for expected failures. Do not leak tracebacks, internal paths, or raw exception text to clients. Resolution failures must name the input path/value and list valid alternatives before any write.
 - Resolve list, column, category, stage, and date references through `src/resolution.py` and `src/dates.py`; never pass caller-supplied column names or filter shapes straight to Zenkit.
+- Category ids are list-specific. Never share category option sets across lists; schema cache keys include the list id, and recorded fixtures pin the real `elementData.predefinedCategories` shape.
+- Workload means the Workload number column in hours, not the date span or Zenkit's null `_duration`. Keep `workload_*` and `span_*` separate.
 - Name tools with the `zenkit_` prefix and snake_case (for example `zenkit_connection_status`). Write a docstring; FastMCP derives the tool description from it.
 - The scaffold must start and run with no credentials and no outbound network access. Do not add network calls at import or startup time.
 - `.env` is ignored but not auto-loaded; document environment variables in `README.md` instead of adding a dotenv dependency.
@@ -92,7 +95,7 @@ openspec/                        OpenSpec specs and in-flight changes
 
 ## Testing rules
 
-- Tests run offline with no Zenkit credentials; clear `ZENKIT_API_KEY`, `ZENKIT_API_BASE_URL`, and `ZENKIT_TIMEZONE` in fixtures when behavior depends on the environment. Reset the in-process idempotency cache between tests.
+- Tests run offline with no Zenkit credentials; clear `ZENKIT_API_KEY`, `ZENKIT_API_BASE_URL`, `ZENKIT_TIMEZONE`, and the cache TTL variables in fixtures when behavior depends on the environment. Reset the in-process idempotency cache, TTL caches, and filter-contract flag between tests.
 - Prefer testing observable MCP behavior through `Client` over calling internal helpers directly.
 - Assert on values and types that distinguish correct behavior, and cover error paths when a tool can fail.
 - `pytest-asyncio` runs in `auto` mode, so async tests need no marker.
@@ -115,4 +118,4 @@ openspec validate <name> --strict     # validate a change
 
 ## Out of scope for the current tool surface
 
-Entry delete/move/copy, list and column management (create, rename, delete), OAuth flows, webhooks, retries with backoff, response caching, and CI pipelines are intentionally not implemented yet. Container deployment through `Dockerfile` and `docker-compose.yml` is supported. Name resolution, date/time-zone handling, validated filters, search, duplicate detection, workload aggregation, batch writes, dry run, dedupe, and best-effort idempotency are part of the current surface; do not drop or bypass them. Do not add the rest without an approved OpenSpec change.
+Entry delete/move/copy, list and column management (create, rename, delete), OAuth flows, webhooks, retries with backoff, response caching, and CI pipelines are intentionally not implemented yet. Container deployment through `Dockerfile` and `docker-compose.yml` is supported. Name resolution, date/time-zone handling, validated filters, text server-side filtering with a cached scan fallback, TTL caching with write invalidation, incremental reads, search, duplicate detection, planned-workload aggregation, batch writes, dry run, dedupe, and best-effort idempotency are part of the current surface; do not drop or bypass them. Do not add the rest without an approved OpenSpec change.

@@ -200,7 +200,7 @@ def test_filter_validates_and_matches_text_and_dates() -> None:
         }
     )
     assert not predicate.matches({f"{TITLE_UUID}_text": "Unrelated"})
-    assert predicate.to_upstream() is None
+    assert [term["text"] for term in predicate.upstream_terms()] == ["api"]
 
 
 def test_filter_rejects_unknown_column_operator_and_value_shape() -> None:
@@ -220,7 +220,7 @@ def test_filter_rejects_unknown_column_operator_and_value_shape() -> None:
 def test_filter_translates_supported_text_condition() -> None:
     current = schema()
     predicate = FilterPredicate.parse(
-        current, {"Title": {"equals": "Hello"}}, zone=parse_zone("UTC")
+        current, {"Title": {"contains": "Hello"}}, zone=parse_zone("UTC")
     )
 
     upstream = predicate.to_upstream()
@@ -229,12 +229,21 @@ def test_filter_translates_supported_text_condition() -> None:
             "TERMS": [
                 {
                     "elementId": current.resolve_column("Title").id,
-                    "modus": "equals",
-                    "value": "Hello",
+                    "modus": "contains",
+                    "text": "Hello",
                 }
             ]
         }
     }
+
+
+def test_equality_filter_stays_client_side_for_case_insensitivity() -> None:
+    predicate = FilterPredicate.parse(
+        schema(), {"Title": {"equals": "Hello"}}, zone=parse_zone("UTC")
+    )
+
+    assert predicate.upstream_terms() == []
+    assert predicate.to_upstream() is None
 
 
 def test_filter_matches_categories_numbers_and_checked() -> None:
@@ -243,3 +252,122 @@ def test_filter_matches_categories_numbers_and_checked() -> None:
     condition = FilterPredicate.parse(current, {"Tags": {"has_any": ["Backend"]}}, zone=zone)
     assert condition.matches({f"{TAGS_UUID}_categories": [11, 12]})
     assert not condition.matches({f"{TAGS_UUID}_categories": [10]})
+
+
+def _category_element(**overrides: Any) -> dict[str, Any]:
+    element = {
+        "id": 9001,
+        "uuid": "99999999-9999-4999-8999-999999999999",
+        "name": "Tags",
+        "dataType": None,
+        "resourceRole": "tags",
+        "elementData": {"predefinedCategories": []},
+        "businessData": {"categories": [], "categories_sort": []},
+    }
+    element.update(overrides)
+    return element
+
+
+def test_element_data_predefined_categories_take_precedence() -> None:
+    element = _category_element(
+        elementData={
+            "predefinedCategories": [
+                {"id": 3, "name": "Third", "sortOrder": 2},
+                {"id": 1, "name": "First", "sortOrder": 0},
+            ]
+        },
+        businessData={
+            "categories_sort": [{"id": 99, "name": "Other", "sortOrder": 0}],
+            "categories": [99],
+        },
+    )
+    current = ListSchema.from_payload({"id": 1, "name": "Sprint"}, [element])
+
+    assert [category.name for category in current.categories_columns[0].categories] == [
+        "First",
+        "Third",
+    ]
+
+
+def test_categories_sort_is_used_when_element_data_is_missing() -> None:
+    element = _category_element(
+        elementData={},
+        businessData={
+            "categories_sort": [
+                {"id": 2, "name": "Second", "sortOrder": 1},
+                {"id": 1, "name": "First", "sortOrder": 0},
+            ],
+            "categories": [1, 2],
+        },
+    )
+    current = ListSchema.from_payload({"id": 1, "name": "Sprint"}, [element])
+
+    assert [category.name for category in current.categories_columns[0].categories] == [
+        "First",
+        "Second",
+    ]
+
+
+def test_category_ids_fall_back_when_only_categories_are_present() -> None:
+    element = _category_element(
+        elementData={}, businessData={"categories": [10, 11], "categories_sort": []}
+    )
+    current = ListSchema.from_payload({"id": 1, "name": "Sprint"}, [element])
+
+    assert [category.id for category in current.categories_columns[0].categories] == [10, 11]
+
+
+def test_archived_and_deprecated_categories_are_excluded_from_names() -> None:
+    element = _category_element(
+        elementData={
+            "predefinedCategories": [
+                {"id": 1, "name": "Active", "sortOrder": 0},
+                {"id": 2, "name": "Archived", "sortOrder": 1, "isArchived": True},
+                {"id": 3, "name": "Deprecated", "sortOrder": 2, "deprecated_at": "2026-01-01"},
+            ]
+        }
+    )
+    current = ListSchema.from_payload({"id": 1, "name": "Sprint"}, [element])
+    tags = current.categories_columns[0]
+
+    assert tags.category_names() == ["Active"]
+    assert current.resolve_categories(tags, "Active") == [1]
+    with pytest.raises(ResolutionError, match="Active"):
+        current.resolve_categories(tags, "Archived")
+    assert current.resolve_categories(tags, 2) == [2]
+
+
+def test_duplicate_category_ids_are_collapsed() -> None:
+    element = _category_element(
+        elementData={
+            "predefinedCategories": [
+                {"id": 1, "name": "First", "sortOrder": 0},
+                {"id": 1, "name": "Duplicate", "sortOrder": 1},
+            ]
+        }
+    )
+    current = ListSchema.from_payload({"id": 1, "name": "Sprint"}, [element])
+
+    assert len(current.categories_columns[0].categories) == 1
+    assert current.categories_columns[0].categories[0].name == "First"
+
+
+def test_recorded_work_element_category_counts() -> None:
+    from tests.test_tools import work_category_elements
+
+    current = ListSchema.from_payload(
+        {"id": 3931055, "name": "Work"},
+        work_category_elements(),
+    )
+    counts = {
+        column.name: len([item for item in column.categories if not item.is_archived])
+        for column in current.categories_columns
+    }
+
+    assert counts == {"Stage": 2, "Tags": 14, "Project": 7, "Priority": 4}
+    assert all(
+        category.name != "Archived Tag"
+        for column in current.categories_columns
+        for category in column.categories
+        if not category.is_archived
+    )

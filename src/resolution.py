@@ -81,6 +81,7 @@ class Category:
     id: Any
     name: str
     is_archived: bool = False
+    sort_order: int = 0
 
 
 @dataclass(frozen=True)
@@ -121,6 +122,7 @@ class ListSchema:
     workspace_id: Any = None
     workspace_name: str | None = None
     columns: tuple[Column, ...] = ()
+    cache_meta: dict[str, Any] | None = None
 
     @classmethod
     def from_payload(cls, list_payload: Mapping[str, Any], elements: Sequence[Any]) -> ListSchema:
@@ -296,7 +298,8 @@ class ListSchema:
             if column.data_type == "text":
                 example[column.field_key] = f"{column.name} example"
             elif column.data_type == _CATEGORIES_TYPE:
-                example[column.field_key] = [category.name for category in column.categories[:1]]
+                visible = [category for category in column.categories if not category.is_archived]
+                example[column.field_key] = [category.name for category in visible[:1]]
             elif column.data_type == "date":
                 example[column.field_key] = "today"
         return example
@@ -405,34 +408,67 @@ def _element_data_type(element: Mapping[str, Any]) -> str | None:
 
 
 def _element_categories(element: Mapping[str, Any]) -> tuple[Category, ...]:
+    element_data = element.get("elementData")
     business_data = element.get("businessData")
-    raw = None
+    sources: list[Any] = []
+    if isinstance(element_data, Mapping):
+        sources.append(element_data.get("predefinedCategories"))
     if isinstance(business_data, Mapping):
-        raw = business_data.get(_CATEGORIES_TYPE)
-    if raw is None:
-        raw = element.get(_CATEGORIES_TYPE)
+        sources.append(business_data.get("categories_sort"))
+        sources.append(business_data.get("categories"))
+    sources.append(element.get(_CATEGORIES_TYPE))
 
-    categories: list[Category] = []
+    parsed: list[Category] = []
+    for raw in sources:
+        candidates = _parse_category_source(raw)
+        if candidates:
+            parsed = candidates
+            break
+
+    deduped: dict[str, Category] = {}
+    for category in parsed:
+        deduped.setdefault(str(category.id), category)
+    return tuple(sorted(deduped.values(), key=lambda item: (item.sort_order, item.name.casefold())))
+
+
+def _parse_category_source(raw: Any) -> list[Category]:
     if isinstance(raw, Mapping):
-        for key, item in raw.items():
-            categories.append(_category(item, fallback_id=key))
-    elif isinstance(raw, list):
-        categories.extend(_category(item) for item in raw)
-    return tuple(category for category in categories if category is not None)
+        parsed = []
+        for index, (key, item) in enumerate(raw.items()):
+            category = _category(item, fallback_id=key, index=index)
+            if category is not None:
+                parsed.append(category)
+        return parsed
+    if isinstance(raw, list):
+        parsed = []
+        for index, item in enumerate(raw):
+            category = _category(item, index=index)
+            if category is not None:
+                parsed.append(category)
+        return parsed
+    return []
 
 
-def _category(item: Any, fallback_id: Any = None) -> Category | None:
+def _category(item: Any, fallback_id: Any = None, index: int = 0) -> Category | None:
     if isinstance(item, Mapping):
-        name = item.get("name")
+        identifier = item.get("id", fallback_id)
+        name = item.get("name") or (str(identifier) if identifier is not None else None)
         if not name:
             return None
+        deprecated = item.get("deprecated_at") or item.get("origin_deprecated_at")
+        archived = bool(item.get("isArchived") or item.get("archived") or deprecated)
+        sort_order = item.get("sortOrder")
         return Category(
-            id=item.get("id", fallback_id),
+            id=identifier,
             name=str(name),
-            is_archived=bool(item.get("isArchived") or item.get("archived")),
+            is_archived=archived,
+            sort_order=int(sort_order) if isinstance(sort_order, (int, float)) else index,
         )
     if isinstance(item, str):
-        return Category(id=fallback_id if fallback_id is not None else item, name=item)
+        identifier = fallback_id if fallback_id is not None else item
+        return Category(id=identifier, name=item, sort_order=index)
+    if isinstance(item, int) and not isinstance(item, bool):
+        return Category(id=item, name=str(item), sort_order=index)
     return None
 
 
@@ -443,6 +479,7 @@ class Condition:
     column: Column
     operator: str
     value: Any
+    range_aware: bool = False
 
     def matches(self, fields: Mapping[str, Any], zone: Any) -> bool:
         """Evaluate the condition against an entry's raw field values."""
@@ -504,18 +541,13 @@ class Condition:
         return start <= actual <= end
 
     def to_upstream(self) -> dict[str, Any] | None:
-        """Translate a condition Zenkit can express natively, else ``None``."""
-        if self.column.id is None:
+        """Translate a text condition into Zenkit's confirmed AND.TERMS shape."""
+        if self.column.id is None or self.column.data_type != "text":
             return None
-        if self.column.data_type == "text" and self.operator in {"equals", "contains"}:
-            return {
-                "elementId": self.column.id,
-                "modus": self.operator,
-                "value": self.value,
-            }
-        if self.column.data_type == "checked" and self.operator == "is":
-            return {"elementId": self.column.id, "modus": "equals", "value": self.value}
-        return None
+        if self.operator != "contains":
+            return None
+        modus = "contains"
+        return {"elementId": self.column.id, "modus": modus, "text": str(self.value)}
 
     def describe(self) -> dict[str, Any]:
         """Return a JSON-friendly description of the condition."""
@@ -575,10 +607,14 @@ class FilterPredicate:
         """Whether every condition matches the entry."""
         return all(condition.matches(fields, self.zone) for condition in self.conditions)
 
+    def upstream_terms(self) -> list[dict[str, Any]]:
+        """Return the terms Zenkit can filter server-side (text conditions only)."""
+        return [term for term in (condition.to_upstream() for condition in self.conditions) if term]
+
     def to_upstream(self) -> dict[str, Any] | None:
-        """Return a native Zenkit filter when every condition is expressible."""
-        terms = [condition.to_upstream() for condition in self.conditions]
-        if not terms or any(term is None for term in terms):
+        """Return the confirmed server filter when at least one text term exists."""
+        terms = self.upstream_terms()
+        if not terms:
             return None
         return {"AND": {"TERMS": terms}}
 

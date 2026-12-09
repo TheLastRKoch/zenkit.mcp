@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -151,7 +153,7 @@ async def test_entries_from_all_pages_are_assembled_in_order() -> None:
     assert page.pages_fetched == 2
     assert page.more is False
     assert page.total == 104
-    assert [body["skip"] for body in bodies] == [0, DEFAULT_PAGE_SIZE]
+    assert [body["skip"] for body in bodies] == [0, DEFAULT_PAGE_SIZE, DEFAULT_PAGE_SIZE * 2]
     assert all(body["limit"] == DEFAULT_PAGE_SIZE for body in bodies)
     assert urls[0] == f"{BASE_URL}/lists/3639611/entries/filter"
 
@@ -311,3 +313,49 @@ async def test_update_entry_error_status_becomes_tool_error(status: int) -> None
     async with make_client(lambda request: httpx.Response(status, json={})) as client:
         with pytest.raises(ToolError, match=f"HTTP {status}"):
             await client.update_entry(3931055, 1204, {"a_text": "x"})
+
+
+async def test_pages_are_fetched_concurrently_but_returned_in_order() -> None:
+    in_flight = 0
+    max_in_flight = 0
+    pages = {
+        0: [{"id": entry_id} for entry_id in range(1, 101)],
+        100: [{"id": entry_id} for entry_id in range(101, 201)],
+        200: [{"id": entry_id} for entry_id in range(201, 301)],
+        300: [{"id": entry_id} for entry_id in range(301, 401)],
+        400: [{"id": entry_id} for entry_id in range(401, 451)],
+    }
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, max_in_flight
+        skip = json.loads(request.content)["skip"]
+        in_flight += 1
+        max_in_flight = max(max_in_flight, in_flight)
+        await asyncio.sleep(0.02)
+        in_flight -= 1
+        return httpx.Response(200, json=pages.get(skip, []))
+
+    async with make_client(handler) as client:
+        page = await client.list_entries("1", limit=450)
+
+    assert [entry["id"] for entry in page.entries] == list(range(1, 451))
+    assert max_in_flight >= 2
+    assert max_in_flight <= 4
+    assert page.pages_fetched == 5
+
+
+async def test_confirmed_filter_contract_matches_the_recorded_payload() -> None:
+    fixture = json.loads((Path(__file__).parent / "fixtures" / "filter_contract.json").read_text())
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        assert json.loads(request.content) == fixture["body"]
+        return httpx.Response(fixture["status"], json=fixture["response"])
+
+    terms = fixture["body"]["filter"]["AND"]["TERMS"]
+    async with make_client(handler) as client:
+        page = await client.query_entries("3931055", terms=terms, limit=1)
+
+    assert page.filter_mode == "server"
+    assert page.entries == fixture["response"]

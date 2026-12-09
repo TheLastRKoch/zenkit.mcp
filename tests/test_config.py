@@ -6,7 +6,12 @@ from config import (
     API_BASE_URL_ENV_VAR,
     API_KEY_ENV_VAR,
     AUTH_TOKEN_ENV_VAR,
+    CACHE_MAX_LISTS_ENV_VAR,
     DEFAULT_API_BASE_URL,
+    DEFAULT_MAX_CONCURRENCY,
+    ENTRIES_TTL_ENV_VAR,
+    MAX_CONCURRENCY_ENV_VAR,
+    SCHEMA_TTL_ENV_VAR,
     TIMEZONE_ENV_VAR,
     HttpAuthSettings,
     Settings,
@@ -135,3 +140,56 @@ def test_invalid_timezone_is_not_rejected_by_settings() -> None:
     settings = Settings.from_env({TIMEZONE_ENV_VAR: "Mars/Olympus"})
 
     assert settings.timezone == "Mars/Olympus"
+
+
+def test_cache_and_concurrency_defaults_apply() -> None:
+    settings = Settings.from_env({})
+
+    assert settings.schema_ttl_seconds == 300
+    assert settings.entries_ttl_seconds == 30
+    assert settings.cache_max_lists == 100
+    assert settings.max_concurrency == DEFAULT_MAX_CONCURRENCY
+
+
+def test_cache_and_concurrency_overrides_apply() -> None:
+    settings = Settings.from_env(
+        {
+            SCHEMA_TTL_ENV_VAR: "10",
+            ENTRIES_TTL_ENV_VAR: "0",
+            CACHE_MAX_LISTS_ENV_VAR: "5",
+            MAX_CONCURRENCY_ENV_VAR: "2",
+        }
+    )
+
+    assert settings.schema_ttl_seconds == 10
+    assert settings.entries_ttl_seconds == 0
+    assert settings.cache_max_lists == 5
+    assert settings.max_concurrency == 2
+
+
+def test_blank_cache_values_use_defaults() -> None:
+    settings = Settings.from_env(
+        {
+            SCHEMA_TTL_ENV_VAR: " ",
+            ENTRIES_TTL_ENV_VAR: " ",
+            CACHE_MAX_LISTS_ENV_VAR: " ",
+            MAX_CONCURRENCY_ENV_VAR: " ",
+        }
+    )
+
+    assert settings.schema_ttl_seconds == 300
+    assert settings.entries_ttl_seconds == 30
+
+
+@pytest.mark.parametrize(
+    ("variable", "value"),
+    [
+        (SCHEMA_TTL_ENV_VAR, "-1"),
+        (ENTRIES_TTL_ENV_VAR, "soon"),
+        (CACHE_MAX_LISTS_ENV_VAR, "0"),
+        (MAX_CONCURRENCY_ENV_VAR, "-2"),
+    ],
+)
+def test_invalid_cache_values_are_rejected(variable: str, value: str) -> None:
+    with pytest.raises(SettingsError, match=variable):
+        Settings.from_env({variable: value})

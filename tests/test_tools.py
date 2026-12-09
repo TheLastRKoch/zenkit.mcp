@@ -15,10 +15,11 @@ import pytest
 from fastmcp import Client, FastMCP
 from fastmcp.exceptions import ToolError
 
+from cache import reset_caches
 from config import API_BASE_URL_ENV_VAR, API_KEY_ENV_VAR, DEFAULT_API_BASE_URL
 from tools.zenkit import _identity_result, register
 from tools.zenkit_writes import _reset_idempotency_for_tests
-from zenkit_api import ZenkitClient
+from zenkit_api import ZenkitClient, reset_filter_contract
 
 TEST_API_KEY = "test-api-key"
 TEST_BASE_URL = "https://example.test/api/v1"
@@ -173,8 +174,12 @@ def clean_zenkit_environment(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     monkeypatch.delenv(API_BASE_URL_ENV_VAR, raising=False)
     monkeypatch.delenv("ZENKIT_TIMEZONE", raising=False)
     _reset_idempotency_for_tests()
+    reset_caches()
+    reset_filter_contract()
     yield
     _reset_idempotency_for_tests()
+    reset_caches()
+    reset_filter_contract()
 
 
 @pytest.fixture
@@ -616,8 +621,9 @@ async def test_get_entries_validates_and_applies_filters(
     assert [item["entry_id"] for item in result.data["items"]] == [1]
     body = zenkit.bodies("POST", f"/lists/{LIST_ID}/entries/filter")[0]
     assert body["filter"] == {
-        "AND": {"TERMS": [{"elementId": 41102987, "modus": "contains", "value": "api"}]}
+        "AND": {"TERMS": [{"elementId": 41102987, "modus": "contains", "text": "api"}]}
     }
+    assert result.data["page"]["filter_mode"] == "server"
 
 
 async def test_get_entries_rejects_an_unknown_filter_column(
@@ -1328,7 +1334,7 @@ async def test_api_tools_are_discoverable(server: FastMCP) -> None:
         assert tools[name].input_schema["type"] == "object"
 
     assert tools["zenkit_get_current_user"].input_schema.get("properties", {}) == {}
-    assert set(tools["zenkit_get_list"].input_schema["properties"]) == {"list_id"}
+    assert set(tools["zenkit_get_list"].input_schema["properties"]) == {"list_id", "refresh"}
     assert set(tools["zenkit_get_entries"].input_schema["properties"]) >= {
         "list_id",
         "filter",
@@ -1579,3 +1585,748 @@ async def test_batch_update_stop_on_error_skips_the_rest(
 
     assert [item["status"] for item in result.data["items"]] == ["failed", "not_attempted"]
     assert zenkit.count("PUT", f"/lists/{LIST_ID}/entries/2") == 0
+
+
+WORK_TAGS_UUID = "cec11385-820c-49ad-bf11-811743af22a7"
+WORK_STAGE_UUID = "a5f75337-7ab3-4982-b96e-e3c5e23a7090"
+WORK_PROJECT_UUID = "0e097c24-a56b-4cee-b15a-3fbbf336f50a"
+WORK_PRIORITY_UUID = "4b32f4d7-c210-4cc9-ba10-83459fda25b4"
+WORK_WORKLOAD_UUID = "7255938a-0658-4f88-9af2-54f42402d425"
+LIFE_WORKLOAD_UUID = "b5fae5ba-d864-442a-9886-fe163a81292e"
+
+
+def recorded_category(
+    identifier: int, name: str, sort_order: int, *, archived: bool = False
+) -> dict[str, Any]:
+    return {
+        "id": identifier,
+        "name": name,
+        "sortOrder": sort_order,
+        "deprecated_at": "2026-01-01T00:00:00Z" if archived else None,
+        "isArchived": archived,
+    }
+
+
+def recorded_element(
+    uuid: str,
+    name: str,
+    *,
+    element_id: int,
+    role: str | None,
+    data_type: str,
+    categories: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    element = make_element(uuid, name, data_type, element_id=element_id, role=role)
+    if categories is not None:
+        element["elementData"] = {"predefinedCategories": categories}
+        element["businessData"] = {
+            "categories": [item["id"] for item in categories if not item["isArchived"]],
+            "categories_sort": [],
+        }
+    return element
+
+
+def work_category_elements() -> list[dict[str, Any]]:
+    tags = [recorded_category(16195050, "Security & Compliance", 0)]
+    tags += [recorded_category(16195110 + index, f"Tag {index}", index + 1) for index in range(13)]
+    tags.append(recorded_category(16195099, "Archived Tag", 20, archived=True))
+    return [
+        TITLE_ELEMENT,
+        DUE_ELEMENT,
+        recorded_element(
+            WORK_STAGE_UUID,
+            "Stage",
+            element_id=44805843,
+            role="stage",
+            data_type="categories",
+            categories=[
+                recorded_category(16195024, "To-Do", 0),
+                recorded_category(16195025, "Done", 1),
+            ],
+        ),
+        recorded_element(
+            WORK_TAGS_UUID,
+            "Tags",
+            element_id=44805857,
+            role="tags",
+            data_type="categories",
+            categories=tags,
+        ),
+        recorded_element(
+            WORK_PROJECT_UUID,
+            "Project",
+            element_id=44805954,
+            role=None,
+            data_type="categories",
+            categories=[recorded_category(16195101 + i, f"Project {i}", i) for i in range(7)],
+        ),
+        recorded_element(
+            WORK_PRIORITY_UUID,
+            "Priority",
+            element_id=44806048,
+            role=None,
+            data_type="categories",
+            categories=[
+                recorded_category(16195098, "P1", 0),
+                recorded_category(16195099, "P2", 1),
+                recorded_category(16195100, "P3", 2),
+                recorded_category(16195101, "P4", 3),
+            ],
+        ),
+        recorded_element(
+            WORK_WORKLOAD_UUID,
+            "Workload",
+            element_id=44837236,
+            role="workload",
+            data_type="number",
+        ),
+    ]
+
+
+async def test_describe_list_reports_recorded_work_category_counts(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    stub_schema(zenkit, list_id=3931055, elements=work_category_elements(), name="Work")
+    zenkit.reply("GET", "/lists/3931055", {"id": 3931055, "name": "Work", "shortId": "sRZ2MfnK146"})
+
+    async with Client(server) as client:
+        result = await client.call_tool("zenkit_describe_list", {"list_id": 3931055})
+
+    columns = {column["name"]: column for column in result.data["columns"]}
+    assert len(columns["Tags"]["categories"]) == 14
+    assert len(columns["Project"]["categories"]) == 7
+    assert len(columns["Priority"]["categories"]) == 4
+    assert len(columns["Stage"]["categories"]) == 2
+    assert result.data["stage"]["stages"] == [
+        {"id": 16195024, "name": "To-Do"},
+        {"id": 16195025, "name": "Done"},
+    ]
+    assert all(category["name"] != "Archived Tag" for category in columns["Tags"]["categories"])
+
+
+async def test_create_task_previews_recorded_tag_and_stage(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    stub_schema(zenkit, list_id=3931055, elements=work_category_elements(), name="Work")
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "zenkit_create_task",
+            {
+                "title": "Review",
+                "list": 3931055,
+                "due_date": "2026-12-09",
+                "timezone": "UTC",
+                "tags": ["Security & Compliance"],
+                "stage": "Done",
+                "dry_run": True,
+            },
+        )
+
+    tags_key = f"{WORK_TAGS_UUID}_categories"
+    stage_key = f"{WORK_STAGE_UUID}_categories"
+    assert result.data["fields"][tags_key] == [16195050]
+    assert result.data["fields"][stage_key] == [16195025]
+    assert zenkit.count("POST", "/lists/3931055/entries") == 0
+
+
+async def test_batch_update_previews_recorded_priority(server: FastMCP, zenkit: StubZenkit) -> None:
+    stub_schema(zenkit, list_id=3931055, elements=work_category_elements(), name="Work")
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "zenkit_batch_update_entries",
+            {
+                "list_id": 3931055,
+                "updates": [{"entry_id": 1, "fields": {"Priority": "P2"}}],
+                "dry_run": True,
+            },
+        )
+
+    priority_key = f"{WORK_PRIORITY_UUID}_categories"
+    assert result.data["items"][0]["fields"][priority_key] == [16195099]
+    assert zenkit.count("PUT", "/lists/3931055/entries/1") == 0
+
+
+async def test_unknown_recorded_category_lists_live_options(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    stub_schema(zenkit, list_id=3931055, elements=work_category_elements(), name="Work")
+
+    async with Client(server) as client:
+        with pytest.raises(ToolError, match="Security & Compliance") as excinfo:
+            await client.call_tool(
+                "zenkit_create_task",
+                {"title": "Review", "list": 3931055, "tags": ["Missing"]},
+            )
+
+    assert "Archived Tag" not in str(excinfo.value)
+
+
+def workload_element(uuid: str, *, element_id: int = 500) -> dict[str, Any]:
+    return make_element(uuid, "Workload", "number", element_id=element_id, role="workload")
+
+
+def workload_entry(
+    entry_id: int,
+    *,
+    title: str,
+    due: str,
+    workload: float | None,
+    end: str | None = None,
+    has_time: bool = False,
+    updated_at: str = "2026-12-09T12:00:00.000Z",
+) -> dict[str, Any]:
+    due_element = f"{DUE_ELEMENT_UUID}"
+    return {
+        "id": entry_id,
+        TITLE_FIELD_KEY: title,
+        DUE_FIELD_KEY: due,
+        f"{due_element}_endDate": end,
+        f"{due_element}_hasTime": has_time,
+        f"{LIFE_WORKLOAD_UUID}_number": workload,
+        "updated_at": updated_at,
+    }
+
+
+async def test_workload_uses_the_workload_column_and_start_day(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    elements = [TITLE_ELEMENT, DUE_ELEMENT, workload_element(LIFE_WORKLOAD_UUID)]
+    stub_schema(zenkit, list_id=3639611, elements=elements, name="Life")
+    entries = [
+        workload_entry(32, title="Training", due="2026-12-01", end="2026-12-31", workload=22),
+        workload_entry(1133, title="Feedback", due="2026-12-01", workload=1),
+        workload_entry(1127, title="Marchamo", due="2026-12-04", workload=0.5),
+        workload_entry(1089, title="Define month", due="2026-12-06", workload=1),
+        workload_entry(1132, title="Clean sandbox", due="2026-12-06", workload=1),
+        workload_entry(
+            1128,
+            title="Backup",
+            due="2026-11-30T14:00:00.000Z",
+            end="2026-11-30T14:30:00.000Z",
+            workload=None,
+            has_time=True,
+        ),
+        workload_entry(875, title="Book", due="2026-12-02", workload=None),
+        workload_entry(1130, title="Recycle", due="2026-12-01", workload=None),
+        workload_entry(1119, title="Azure", due="2026-12-02", workload=0),
+    ]
+    zenkit.reply("POST", "/lists/3639611/entries/filter", entries)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "zenkit_sum_workload_by_day",
+            {
+                "list_id": 3639611,
+                "due_from": "2026-11-30",
+                "due_to": "2026-12-06",
+                "timezone": "America/Costa_Rica",
+            },
+        )
+
+    hours = {day["date"]: day["workload_hours"] for day in result.data["days"]}
+    assert hours == {
+        "2026-11-30": 0.0,
+        "2026-12-01": 23.0,
+        "2026-12-02": 0.0,
+        "2026-12-04": 0.5,
+        "2026-12-06": 2.0,
+    }
+    assert result.data["total_hours"] == 25.5
+    assert result.data["entries_without_workload"] == 3
+    assert result.data["zero_workload_entries"] == 1
+    assert result.data["workload_column"] == "Workload"
+    assert result.data["range_policy"] == "start_day"
+    assert result.data["cache"]["source"] == "api"
+
+
+async def test_workload_spread_divides_across_the_range(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    elements = [TITLE_ELEMENT, DUE_ELEMENT, workload_element(LIFE_WORKLOAD_UUID)]
+    stub_schema(zenkit, list_id=3639611, elements=elements, name="Life")
+    entries = [
+        workload_entry(32, title="Training", due="2026-12-01", end="2026-12-31", workload=22)
+    ]
+    zenkit.reply("POST", "/lists/3639611/entries/filter", entries)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "zenkit_sum_workload_by_day",
+            {
+                "list_id": 3639611,
+                "range_policy": "spread",
+                "due_from": "2026-12-01",
+                "due_to": "2026-12-31",
+                "timezone": "UTC",
+            },
+        )
+
+    assert len(result.data["days"]) == 31
+    assert result.data["total_hours"] == 22.0
+    assert result.data["days"][0]["workload_hours"] == 0.71
+
+
+async def test_workload_falls_back_to_span_without_a_workload_column(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    stub_schema(zenkit, list_id=3639611, name="Life")
+    day = int(datetime(2026, 12, 9, tzinfo=UTC).timestamp())
+    zenkit.reply(
+        "POST",
+        "/lists/3639611/entries/filter",
+        [
+            {
+                "id": 1,
+                DUE_FIELD_KEY: day,
+                f"{DUE_ELEMENT_UUID}_endDate": day + 3600,
+                f"{DUE_ELEMENT_UUID}_hasTime": True,
+            }
+        ],
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "zenkit_sum_workload_by_day",
+            {"list_id": 3639611, "due_on": "2026-12-09", "timezone": "UTC"},
+        )
+
+    assert result.data["workload_source"] == "timed_span"
+    assert result.data["total_hours"] == 1.0
+    assert "No Workload column" in result.data["warning"]
+
+
+async def test_get_entries_filters_by_updated_since(server: FastMCP, zenkit: StubZenkit) -> None:
+    stub_schema(zenkit)
+    zenkit.reply(
+        "POST",
+        f"/lists/{LIST_ID}/entries/filter",
+        [
+            {"id": 1, TITLE_FIELD_KEY: "Old", "updated_at": "2026-12-01T00:00:00.000Z"},
+            {"id": 2, TITLE_FIELD_KEY: "New", "updated_at": "2026-12-09T00:00:00.000Z"},
+        ],
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "zenkit_get_entries",
+            {
+                "list_id": LIST_ID,
+                "updated_since": "2026-12-05",
+                "timezone": "UTC",
+            },
+        )
+
+    assert [item["entry_id"] for item in result.data["items"]] == [2]
+    assert result.data["page"]["incremental_mode"] == "client"
+
+
+async def test_updated_since_without_a_timestamp_fails_loudly(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    stub_schema(zenkit)
+    zenkit.reply(
+        "POST",
+        f"/lists/{LIST_ID}/entries/filter",
+        [{"id": 1, TITLE_FIELD_KEY: "No timestamp"}],
+    )
+
+    async with Client(server) as client:
+        with pytest.raises(ToolError, match="updated_at"):
+            await client.call_tool(
+                "zenkit_get_entries",
+                {"list_id": LIST_ID, "updated_since": "2026-12-05", "timezone": "UTC"},
+            )
+
+
+async def test_schema_and_entry_cache_avoid_repeat_requests(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    stub_schema(zenkit)
+    zenkit.reply(
+        "POST",
+        f"/lists/{LIST_ID}/entries/filter",
+        [{"id": 1, TITLE_FIELD_KEY: "Cached"}],
+    )
+
+    async with Client(server) as client:
+        first = await client.call_tool("zenkit_get_entries", {"list_id": LIST_ID})
+        second = await client.call_tool("zenkit_get_entries", {"list_id": LIST_ID})
+        refreshed = await client.call_tool(
+            "zenkit_get_entries", {"list_id": LIST_ID, "refresh": True}
+        )
+
+    assert first.data["page"]["cache"]["source"] == "api"
+    assert second.data["page"]["cache"]["source"] == "memory"
+    assert second.data["page"]["cache"]["pages_fetched"] == 0
+    assert refreshed.data["page"]["cache"]["source"] == "api"
+    assert zenkit.count("POST", f"/lists/{LIST_ID}/entries/filter") == 2
+    assert zenkit.count("GET", f"/lists/{LIST_ID}/elements") == 2
+
+
+async def test_successful_write_invalidates_the_entry_cache(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    stub_schema(zenkit)
+    zenkit.reply(
+        "POST",
+        f"/lists/{LIST_ID}/entries/filter",
+        [{"id": 1, TITLE_FIELD_KEY: "Before"}],
+    )
+    zenkit.reply(
+        "POST",
+        f"/lists/{LIST_ID}/entries",
+        {"id": 2, TITLE_FIELD_KEY: "After"},
+        status=201,
+    )
+
+    async with Client(server) as client:
+        await client.call_tool("zenkit_get_entries", {"list_id": LIST_ID})
+        await client.call_tool(
+            "zenkit_create_entry", {"list_id": LIST_ID, "fields": {"Title": "After"}}
+        )
+        await client.call_tool("zenkit_get_entries", {"list_id": LIST_ID})
+
+    assert zenkit.count("POST", f"/lists/{LIST_ID}/entries/filter") == 2
+
+
+async def test_rejected_filter_falls_back_to_a_scan(server: FastMCP, zenkit: StubZenkit) -> None:
+    stub_schema(zenkit)
+    calls = {"filtered": 0, "plain": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if "filter" in body:
+            calls["filtered"] += 1
+            return httpx.Response(400, json={"error": {"message": "Invalid parameters"}})
+        calls["plain"] += 1
+        return httpx.Response(200, json=[{"id": 1, TITLE_FIELD_KEY: "API docs"}])
+
+    zenkit.reply_dynamic("POST", f"/lists/{LIST_ID}/entries/filter", handler)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "zenkit_get_entries",
+            {"list_id": LIST_ID, "filter": {"Title": {"contains": "api"}}},
+        )
+        second = await client.call_tool(
+            "zenkit_get_entries",
+            {"list_id": LIST_ID, "filter": {"Title": {"contains": "api"}}, "refresh": True},
+        )
+
+    assert [item["entry_id"] for item in result.data["items"]] == [1]
+    assert result.data["page"]["filter_mode"] == "scan"
+    assert calls == {"filtered": 1, "plain": 2}
+    assert second.data["page"]["filter_mode"] == "scan"
+
+
+async def test_search_scans_lists_concurrently_and_keeps_order(
+    server: FastMCP, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    in_flight = 0
+    max_in_flight = 0
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal in_flight, max_in_flight
+        path = request.url.path.removeprefix("/api/v1")
+        if path == "/lists/1":
+            return httpx.Response(200, json={"id": 1, "name": "One"})
+        if path == "/lists/2":
+            return httpx.Response(200, json={"id": 2, "name": "Two"})
+        if path.endswith("/elements"):
+            return httpx.Response(200, json=[TITLE_ELEMENT])
+        if path.endswith("/entries/filter"):
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0.05)
+            in_flight -= 1
+            list_id = 1 if "/lists/1/" in path else 2
+            return httpx.Response(
+                200,
+                json=[
+                    {"id": list_id, "uuid": f"entry-{list_id}", TITLE_FIELD_KEY: f"match {list_id}"}
+                ],
+            )
+        return httpx.Response(404, json={"error": "not found"})
+
+    transport = httpx.MockTransport(handler)
+    original_from_env = ZenkitClient.from_env.__func__
+
+    def from_env(
+        cls: type[ZenkitClient], environ: Mapping[str, str] | None = None, **kwargs: Any
+    ) -> ZenkitClient:
+        kwargs.setdefault("transport", transport)
+        return original_from_env(cls, environ, **kwargs)
+
+    monkeypatch.setattr(ZenkitClient, "from_env", classmethod(from_env))
+    monkeypatch.setenv(API_KEY_ENV_VAR, TEST_API_KEY)
+    monkeypatch.setenv(API_BASE_URL_ENV_VAR, TEST_BASE_URL)
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "zenkit_search_entries", {"query": "match", "lists": [1, 2]}
+        )
+
+    assert max_in_flight >= 2
+    assert [(item["list_id"], item["entry_id"]) for item in result.data["items"]] == [
+        (1, 1),
+        (2, 2),
+    ]
+
+
+async def test_describe_list_uses_schema_cache_and_refresh(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    stub_schema(zenkit)
+
+    async with Client(server) as client:
+        first = await client.call_tool("zenkit_describe_list", {"list_id": LIST_ID})
+        second = await client.call_tool("zenkit_describe_list", {"list_id": LIST_ID})
+        refreshed = await client.call_tool(
+            "zenkit_describe_list", {"list_id": LIST_ID, "refresh": True}
+        )
+
+    assert first.data["cache"]["source"] == "api"
+    assert second.data["cache"]["source"] == "memory"
+    assert refreshed.data["cache"]["source"] == "api"
+    assert zenkit.count("GET", f"/lists/{LIST_ID}") == 2
+    assert zenkit.count("GET", f"/lists/{LIST_ID}/elements") == 2
+
+
+async def test_incremental_query_reuses_a_fresh_cache_and_refreshes_stale_data(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    stub_schema(zenkit)
+    zenkit.reply(
+        "POST",
+        f"/lists/{LIST_ID}/entries/filter",
+        [{"id": 1, TITLE_FIELD_KEY: "Recent", "updated_at": "2026-12-09T00:00:00.000Z"}],
+    )
+
+    async with Client(server) as client:
+        await client.call_tool("zenkit_find_duplicates", {"list_id": LIST_ID})
+        cached = await client.call_tool(
+            "zenkit_get_entries",
+            {"list_id": LIST_ID, "updated_since": "2026-12-01", "timezone": "UTC"},
+        )
+        after = zenkit.count("POST", f"/lists/{LIST_ID}/entries/filter")
+        refreshed = await client.call_tool(
+            "zenkit_get_entries",
+            {"list_id": LIST_ID, "updated_since": "tomorrow", "timezone": "UTC"},
+        )
+
+    assert cached.data["page"]["cache"]["source"] == "memory"
+    assert after == 1
+    assert refreshed.data["page"]["cache"]["source"] == "api"
+    assert zenkit.count("POST", f"/lists/{LIST_ID}/entries/filter") == 2
+
+
+async def test_end_to_end_cache_filter_fallback_incremental_category_and_workload(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    elements = work_category_elements() + [workload_element(WORK_WORKLOAD_UUID)]
+    stub_schema(zenkit, list_id=3931055, elements=elements, name="Work")
+    entry = {
+        "id": 1,
+        "uuid": "recorded-entry",
+        TITLE_FIELD_KEY: "Review security findings",
+        DUE_FIELD_KEY: "2026-12-09",
+        None: None,
+        f"{WORK_WORKLOAD_UUID}_number": 2,
+        "updated_at": "2026-12-09T12:00:00.000Z",
+    }
+    entry.pop(None)
+    calls = {"filtered": 0, "plain": 0}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content)
+        if "filter" in body:
+            calls["filtered"] += 1
+            return httpx.Response(400, json={"error": {"message": "Invalid parameters"}})
+        calls["plain"] += 1
+        return httpx.Response(200, json=[entry])
+
+    zenkit.reply_dynamic("POST", "/lists/3931055/entries/filter", handler)
+
+    async with Client(server) as client:
+        first = await client.call_tool("zenkit_describe_list", {"list_id": 3931055})
+        second = await client.call_tool("zenkit_describe_list", {"list_id": 3931055})
+        refreshed = await client.call_tool(
+            "zenkit_describe_list", {"list_id": 3931055, "refresh": True}
+        )
+        fallback = await client.call_tool(
+            "zenkit_get_entries",
+            {"list_id": 3931055, "filter": {"Title": {"contains": "security"}}},
+        )
+        incremental = await client.call_tool(
+            "zenkit_get_entries",
+            {"list_id": 3931055, "updated_since": "2026-12-01", "timezone": "UTC"},
+        )
+        preview = await client.call_tool(
+            "zenkit_create_task",
+            {
+                "title": "Review",
+                "list": 3931055,
+                "due_date": "2026-12-09",
+                "timezone": "UTC",
+                "tags": ["Security & Compliance"],
+                "stage": "Done",
+                "dry_run": True,
+            },
+        )
+        workload = await client.call_tool(
+            "zenkit_sum_workload_by_day",
+            {"list_id": 3931055, "due_on": "2026-12-09", "timezone": "UTC"},
+        )
+        spread = await client.call_tool(
+            "zenkit_sum_workload_by_day",
+            {
+                "list_id": 3931055,
+                "range_policy": "spread",
+                "due_from": "2026-12-09",
+                "due_to": "2026-12-09",
+                "timezone": "UTC",
+            },
+        )
+
+    assert first.data["cache"]["source"] == "api"
+    assert second.data["cache"]["source"] == "memory"
+    assert refreshed.data["cache"]["source"] == "api"
+    assert fallback.data["page"]["filter_mode"] == "scan"
+    assert incremental.data["page"]["incremental_mode"] == "client"
+    assert preview.data["fields"][f"{WORK_TAGS_UUID}_categories"] == [16195050]
+    assert preview.data["fields"][f"{WORK_STAGE_UUID}_categories"] == [16195025]
+    assert workload.data["total_hours"] == 2.0
+    assert workload.data["workload_column"] == "Workload"
+    assert spread.data["range_policy"] == "spread"
+    assert spread.data["total_hours"] == 2.0
+
+
+async def test_cache_contents_never_include_the_api_key(
+    server: FastMCP, zenkit: StubZenkit, caplog: pytest.LogCaptureFixture
+) -> None:
+    from cache import caches_for
+    from config import Settings
+
+    caplog.set_level(logging.DEBUG)
+
+    stub_schema(zenkit)
+    zenkit.reply(
+        "POST",
+        f"/lists/{LIST_ID}/entries/filter",
+        [{"id": 1, TITLE_FIELD_KEY: "Cached"}],
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool("zenkit_get_entries", {"list_id": LIST_ID})
+
+    schema_cache, entries_cache = caches_for(Settings.from_env())
+    assert TEST_API_KEY not in repr(schema_cache._values)
+    assert TEST_API_KEY not in repr(entries_cache._values)
+    assert TEST_API_KEY not in repr(result)
+    assert TEST_API_KEY not in caplog.text
+
+
+async def test_batch_create_invalidates_the_entry_cache(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    stub_schema(zenkit)
+    zenkit.reply(
+        "POST",
+        f"/lists/{LIST_ID}/entries/filter",
+        [{"id": 1, TITLE_FIELD_KEY: "Before"}],
+    )
+    zenkit.reply(
+        "POST",
+        f"/lists/{LIST_ID}/entries",
+        {"id": 2, TITLE_FIELD_KEY: "After"},
+        status=201,
+    )
+
+    async with Client(server) as client:
+        await client.call_tool("zenkit_find_duplicates", {"list_id": LIST_ID})
+        await client.call_tool(
+            "zenkit_batch_create_entries",
+            {"list_id": LIST_ID, "items": [{"Title": "After"}]},
+        )
+        await client.call_tool("zenkit_get_entries", {"list_id": LIST_ID})
+
+    assert zenkit.count("POST", f"/lists/{LIST_ID}/entries/filter") == 2
+
+
+async def test_concurrent_identical_queries_load_the_page_once(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    stub_schema(zenkit)
+    zenkit.reply(
+        "POST",
+        f"/lists/{LIST_ID}/entries/filter",
+        [{"id": 1, TITLE_FIELD_KEY: "Once"}],
+    )
+
+    async with Client(server) as client:
+        await asyncio.gather(
+            client.call_tool("zenkit_get_entries", {"list_id": LIST_ID}),
+            client.call_tool("zenkit_get_entries", {"list_id": LIST_ID}),
+        )
+
+    assert zenkit.count("POST", f"/lists/{LIST_ID}/entries/filter") == 1
+
+
+async def test_workload_column_override_and_type_error(server: FastMCP, zenkit: StubZenkit) -> None:
+    effort = make_element(
+        "aaaaaaaa-0000-4000-8000-000000000001", "Effort", "number", element_id=600
+    )
+    stub_schema(zenkit, elements=[TITLE_ELEMENT, DUE_ELEMENT, effort], name="Life")
+    zenkit.reply(
+        "POST",
+        f"/lists/{LIST_ID}/entries/filter",
+        [
+            {
+                "id": 1,
+                DUE_FIELD_KEY: "2026-12-09",
+                "aaaaaaaa-0000-4000-8000-000000000001_number": 1.5,
+            }
+        ],
+    )
+
+    async with Client(server) as client:
+        result = await client.call_tool(
+            "zenkit_sum_workload_by_day",
+            {"list_id": LIST_ID, "workload_column": "Effort", "due_on": "2026-12-09"},
+        )
+        with pytest.raises(ToolError, match="not a number"):
+            await client.call_tool(
+                "zenkit_sum_workload_by_day",
+                {"list_id": LIST_ID, "workload_column": "Title"},
+            )
+
+    assert result.data["total_hours"] == 1.5
+    assert result.data["workload_column"] == "Effort"
+
+
+async def test_batch_update_invalidates_the_entry_cache(
+    server: FastMCP, zenkit: StubZenkit
+) -> None:
+    stub_schema(zenkit)
+    zenkit.reply(
+        "POST",
+        f"/lists/{LIST_ID}/entries/filter",
+        [{"id": 1, TITLE_FIELD_KEY: "Before"}],
+    )
+    zenkit.reply(
+        "PUT",
+        f"/lists/{LIST_ID}/entries/1",
+        {"id": 1, TITLE_FIELD_KEY: "After"},
+    )
+
+    async with Client(server) as client:
+        await client.call_tool("zenkit_find_duplicates", {"list_id": LIST_ID})
+        await client.call_tool(
+            "zenkit_batch_update_entries",
+            {"list_id": LIST_ID, "updates": [{"entry_id": 1, "fields": {"Title": "After"}}]},
+        )
+        await client.call_tool("zenkit_get_entries", {"list_id": LIST_ID})
+
+    assert zenkit.count("POST", f"/lists/{LIST_ID}/entries/filter") == 2

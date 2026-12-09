@@ -173,21 +173,21 @@ VS Code (`.vscode/mcp.json`):
 
 ## Tools
 
-All tools use the `zenkit_` prefix. API-backed tools read `ZENKIT_API_KEY`, `ZENKIT_API_BASE_URL`, and the optional `ZENKIT_TIMEZONE` from the environment on every call, attach the key as the `Zenkit-API-Key` header, and fail with an error naming `ZENKIT_API_KEY` when no key is configured.
+All tools use the `zenkit_` prefix. API-backed tools read `ZENKIT_API_KEY`, `ZENKIT_API_BASE_URL`, the optional `ZENKIT_TIMEZONE`, and the cache/concurrency settings from the environment on every call, attach the key as the `Zenkit-API-Key` header, and fail with an error naming `ZENKIT_API_KEY` when no key is configured.
 
 | Tool | Parameters | Returns |
 | --- | --- | --- |
 | `zenkit_connection_status` | — | Configuration state and the effective base URL; makes no network calls. |
 | `zenkit_get_current_user` | — | The authenticated user's identity; validates the configured key. |
 | `zenkit_list_lists` | — | Accessible lists with `id`, `name`, `short_id`, and workspace context. |
-| `zenkit_get_list` | `list_id` | A list summary resolved from an id, shortId, or unique name. |
-| `zenkit_describe_list` | `list_id` | Columns with uuid/name/type/field key, category ids and names, Stage options, and an example payload. |
-| `zenkit_list_columns` | `list_id` | Columns with `id`, `uuid`, `name`, `data_type`, `resource_role`, and categories. |
-| `zenkit_get_entries` | `list_id`, `filter=None`, `limit=100`, `skip=0`, `cursor=None`, `timezone=None`, `due_from`, `due_to`, `due_on`, `has_time`, `date_column` | `items` plus `page` metadata; entries carry `list_id`, `entry_id`, `fields`, and `dates`. |
-| `zenkit_get_entry` | `list_id`, `entry_id`, `timezone=None` | One namespaced entry with local and UTC date forms. |
-| `zenkit_search_entries` | `query`, `lists=None`, `list_id=None`, `mode="contains"`, `limit=50`, `cursor=None`, `timezone=None` | Title matches with list name, namespaced identity, and page metadata. |
-| `zenkit_find_duplicates` | `list_id`, `column=None`, `limit=100`, `timezone=None` | Groups of entries sharing a normalized title (and optional column value). |
-| `zenkit_sum_workload_by_day` | `list_id`, `date_column=None`, `due_from`, `due_to`, `due_on`, `has_time`, `timezone=None` | Per-day seconds, minutes, hours, and entry counts plus `truncated`. |
+| `zenkit_get_list` | `list_id`, `refresh=False` | A list summary resolved from an id, shortId, or unique name. |
+| `zenkit_describe_list` | `list_id`, `refresh=False` | Columns with uuid/name/type/field key, category ids and names, Stage options, and an example payload. |
+| `zenkit_list_columns` | `list_id`, `refresh=False` | Columns with `id`, `uuid`, `name`, `data_type`, `resource_role`, and categories. |
+| `zenkit_get_entries` | `list_id`, `filter=None`, `limit=100`, `skip=0`, `cursor=None`, `timezone=None`, `due_from`, `due_to`, `due_on`, `has_time`, `date_column`, `updated_since=None`, `refresh=False` | `items` plus `page` and `cache` metadata; entries carry `list_id`, `entry_id`, `fields`, and `dates`. |
+| `zenkit_get_entry` | `list_id`, `entry_id`, `timezone=None`, `refresh=False` | One namespaced entry with local and UTC date forms. |
+| `zenkit_search_entries` | `query`, `lists=None`, `list_id=None`, `mode="contains"`, `limit=50`, `cursor=None`, `timezone=None`, `updated_since=None`, `refresh=False` | Title matches with list name, namespaced identity, and page metadata. |
+| `zenkit_find_duplicates` | `list_id`, `column=None`, `limit=100`, `timezone=None`, `refresh=False` | Groups of entries sharing a normalized title (and optional column value). |
+| `zenkit_sum_workload_by_day` | `list_id`, `workload_column=None`, `date_column=None`, `range_policy="start_day"`, `due_from`, `due_to`, `due_on`, `has_time`, `timezone=None`, `updated_since=None`, `refresh=False` | Per-day workload and span seconds/hours, entry counts, missing/zero workload entries, and `truncated`. |
 | `zenkit_create_task` | `title`, `list`, `due_date="today"`, `start=None`, `end=None`, `timezone=None`, `tags=None`, `stage=None`, `fields=None`, `dry_run=False`, `dedupe_on=None`, `idempotency_key=None` | The created entry and every resolved value, in one call. |
 | `zenkit_create_entry` | `list_id`, `fields`, `timezone=None`, `stage=None`, `stage_column=None`, `dry_run=False`, `dedupe_on=None`, `idempotency_key=None` | The created entry with resolved fields and namespaced identity. |
 | `zenkit_update_entry` | `list_id`, `entry_id`, `fields`, `timezone=None`, `stage=None`, `stage_column=None`, `dry_run=False` | The updated entry with resolved fields. |
@@ -238,7 +238,7 @@ Writes convert a date into Zenkit's epoch representation with its `hasTime`, `en
 
 Conditions are ANDed. Text matching is case-insensitive, and date operators compare local calendar days in the query zone. Unknown columns, unsupported operators, and wrong-shaped values are rejected before the request. The first-class `due_from`, `due_to`, `due_on`, and `has_time` parameters compile into the same predicate; `due_on` and `due_to` are inclusive local days.
 
-Filters and date filters are evaluated by the server. When Zenkit can express a condition natively, it is also sent upstream; otherwise the server evaluates it over a bounded scan and reports `page.truncated` when the scan cap is reached. Use a narrower filter or a smaller limit when `truncated` is true.
+Only text `contains` conditions are sent to Zenkit's filter endpoint, using its confirmed `AND.TERMS` shape with `elementId`, `modus`, and `text`. Live probing shows that category, date, number, and checked terms are accepted but ignored, so those conditions are evaluated over a cached scan. If no text term exists, the server sends no filter body. A rejected filter request falls back once to a scan and never surfaces the server's own rejection as the tool result. The page reports `filter_mode` as `server`, `scan`, or `none`; check `truncated` when the fallback scan hits its cap.
 
 ### Pagination
 
@@ -248,7 +248,13 @@ Paged tools return an envelope rather than a bare list:
 {"items": [...], "page": {"returned": 100, "limit": 100, "skip": 0, "total": null, "next_cursor": "…", "truncated": false, "pages_fetched": 1}}
 ```
 
-Zenkit returns at most 100 entries per request, so larger limits are fetched sequentially: a 5000-entry scan is about 50 requests. The server does not retry automatically; a rate-limited or failed request is surfaced as a tool error so the caller can narrow the query or retry later. This envelope replaced the earlier bare-list result, so a client that indexed straight into the response must read `items` instead. `total` is reported only when the requested window completed a scan; `next_cursor` resumes from the last returned entry and is refused if reused with a different query. `truncated` marks a bounded search or aggregation that stopped at its page cap.
+Zenkit returns at most 100 entries per request, so a 5000-entry scan is about 50 requests; after the first page, pages are fetched in a bounded concurrent window (default 4) and returned in order. The server does not retry automatically; a rate-limited or failed request is surfaced as a tool error so the caller can narrow the query or retry later. This envelope replaced the earlier bare-list result, so a client that indexed straight into the response must read `items` instead. `total` is reported only when the requested window completed a scan; `next_cursor` resumes from the last returned entry and is refused if reused with a different query. `truncated` marks a bounded search or aggregation that stopped at its page cap.
+
+### Caching and freshness
+
+List schemas (list + elements) and entry pages/scans are cached in-process per base URL and list id. Schemas use `ZENKIT_SCHEMA_TTL_SECONDS` (default 300); entries use `ZENKIT_ENTRIES_TTL_SECONDS` (default 30). A successful create or update invalidates that list's entry cache; schemas stay until their TTL because writes cannot change columns. Every read tool accepts `refresh=True` to bypass and replace cached values. Results report `cache.source` (`memory` or `api`), `cache.age_seconds`, and `cache.pages_fetched`, so a repeat call costs zero requests and a refresh is explicit.
+
+Caches are process-local: restarting the server clears them, and another process does not share them. Category ids are list-specific, so schemas are never shared across lists.
 
 ### Dashboard writes
 
@@ -266,6 +272,10 @@ Zenkit returns at most 100 entries per request, so larger limits are fetched seq
 }
 ```
 
+### Workload
+
+`zenkit_sum_workload_by_day` reads the column named `Workload` (or `workload_column`), treats its value as hours, and converts it to seconds. Null Workload entries are excluded and returned in `missing_workload_entries`; explicit zero values contribute zero and are counted in `zero_workload_entries`. A timed entry's calendar span is reported separately as `span_seconds`/`span_hours` and is never added to planned workload unless the list has no Workload column, in which case the tool falls back to timed span with a warning. `range_policy="start_day"` attributes a range task's hours to its start day; `"spread"` divides them evenly across inclusive calendar days, with the remainder on the last day. Both per-day and totals report `workload_*`, `span_*`, and the legacy `seconds`/`hours` workload aliases. Use `updated_since` to restrict entries to those changed after a cutoff; Zenkit exposes no upstream parameter, so this filters on `updated_at` client-side and reports `incremental_mode: "client"`.
+
 Every write accepts `dry_run`, which resolves and validates the payload and returns the values it would store without sending a create or update. `dedupe_on` skips a create when an existing entry matches every named column and returns it with `status: "skipped"`. `idempotency_key` returns the original result for a repeated key; this guarantee is best effort and lasts only for the running server process. Batch tools report one result per item (`created`, `updated`, `skipped`, `failed`, or `not_attempted`), continue past failures unless `stop_on_error` is set, and have no rollback — Zenkit has no batch endpoint.
 
 ### Data-model caveats
@@ -273,7 +283,7 @@ Every write accepts `dry_run`, which resolves and validates the payload and retu
 - **Duplicate list names are common.** Resolution refuses an ambiguous name and lists candidates; keep a list's id or shortId when automating.
 - **Ids are not global.** A list id only identifies a list, and an entry id only identifies an entry within its list; always pass both.
 - **Project and Tags are inconsistent across lists.** Some lists call the categories column `Project`, others `Tags`, and some have neither. Use `zenkit_describe_list` rather than assuming a name.
-- **Workload on range tasks is split.** A timed task spanning several days contributes only the overlapping time to each day; a date-only entry contributes its stored duration or is counted in `entries_without_duration`. For example, a 1-hour and a 1.5-hour timed entry on the same day report `seconds: 9000` and `hours: 2.5`.
+- **Workload is planned effort, not calendar occupancy.** It comes from the Workload number column in hours; timed span is reported separately. Null Workload entries are listed explicitly, and range attribution depends on `range_policy`.
 - **A full scan costs requests.** 100 entries per request means a broad search, duplicate check, or workload report can take many calls; check `page.truncated` and `pages_fetched`.
 
 ## Configuration
@@ -286,6 +296,10 @@ The server reads Zenkit configuration from environment variables:
 | `ZENKIT_API_BASE_URL` | No | `https://zenkit.com/api/v1` | Base URL for the Zenkit API. Must be an absolute HTTPS URL; plaintext URLs are rejected so the API key is never sent unencrypted. |
 | `ZENKIT_MCP_AUTH_TOKEN` | Yes, for HTTP on a non-loopback host | — | Bearer token that clients must send to the Streamable HTTP endpoint. It is never logged or returned. |
 | `ZENKIT_TIMEZONE` | No | `UTC` | Default zone for relative dates and local/UTC date reporting. Accepts an IANA name, `UTC±HH:MM`, or `GMT±H`. |
+| `ZENKIT_SCHEMA_TTL_SECONDS` | No | `300` | Seconds a list schema is cached; `0` disables schema caching. |
+| `ZENKIT_ENTRIES_TTL_SECONDS` | No | `30` | Seconds an entry page or scan is cached; `0` disables entry caching. |
+| `ZENKIT_CACHE_MAX_LISTS` | No | `100` | Maximum lists held in each cache; least-recently-used lists are evicted. |
+| `ZENKIT_MAX_CONCURRENCY` | No | `4` | Maximum simultaneous page fetches or list scans. |
 
 The `zenkit_connection_status` tool reports whether a key is configured and which base URL is in effect, without contacting Zenkit:
 
@@ -304,6 +318,7 @@ Every other API-backed tool sends requests to the configured base URL. A missing
 src/server.py         create_server(), module-level mcp, CLI + transports
 src/config.py         environment settings and URL validation
 src/zenkit_api.py     ZenkitClient: auth header, error mapping, pagination, bounded scans
+src/cache.py         async TTL/LRU schema and entry caches
 src/resolution.py     list/column/category/stage resolution and the validated filter DSL
 src/dates.py          relative dates, time zones, and local/UTC date forms
 src/workload.py       per-day workload bucketing
@@ -347,6 +362,8 @@ The project version lives in `VERSION`, which `pyproject.toml` reads dynamically
 - **A list name is rejected as ambiguous** — duplicate list names are common; pass the numeric id or shortId from the error candidates.
 - **A scan reports `truncated: true`** — the bounded scan hit its page cap; narrow the filter or query a smaller range and check `pages_fetched` for the request cost.
 - **Writes fail with an unknown column or category** — run `zenkit_describe_list` and use one of the reported names, or the raw `<uuid>_<dataType>` key.
+- **A repeat read returns stale data** — entry caches live for `ZENKIT_ENTRIES_TTL_SECONDS`; pass `refresh=True` or lower the TTL. Writes invalidate the list immediately.
+- **`updated_since` fails** — the list must expose `updated_at` (or `last_modified`); Zenkit has no upstream updated-since filter, so this is a client-side filter over a scan.
 - **`Refusing to serve HTTP` on startup** — a non-loopback host was selected without `ZENKIT_MCP_AUTH_TOKEN`; set the token or bind `127.0.0.1`.
 
 ## Scope
