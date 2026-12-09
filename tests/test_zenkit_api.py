@@ -145,9 +145,12 @@ async def test_entries_from_all_pages_are_assembled_in_order() -> None:
         return httpx.Response(200, json=pages.get(body["skip"], []))
 
     async with make_client(handler) as client:
-        entries = await client.list_entries("3639611", limit=250)
+        page = await client.list_entries("3639611", limit=250)
 
-    assert [entry["id"] for entry in entries] == list(range(1, 105))
+    assert [entry["id"] for entry in page.entries] == list(range(1, 105))
+    assert page.pages_fetched == 2
+    assert page.more is False
+    assert page.total == 104
     assert [body["skip"] for body in bodies] == [0, DEFAULT_PAGE_SIZE]
     assert all(body["limit"] == DEFAULT_PAGE_SIZE for body in bodies)
     assert urls[0] == f"{BASE_URL}/lists/3639611/entries/filter"
@@ -161,9 +164,9 @@ async def test_filter_and_window_are_sent_verbatim() -> None:
         return httpx.Response(200, json=[{"id": 1}, {"id": 2}])
 
     async with make_client(handler) as client:
-        entries = await client.list_entries(3639611, filter={"AND": {}}, limit=2, skip=40)
+        page = await client.list_entries(3639611, filter={"AND": {}}, limit=2, skip=40)
 
-    assert [entry["id"] for entry in entries] == [1, 2]
+    assert [entry["id"] for entry in page.entries] == [1, 2]
     assert len(seen) == 1
     assert json.loads(seen[0].content) == {"limit": 2, "skip": 40, "filter": {"AND": {}}}
     assert str(seen[0].url) == f"{BASE_URL}/lists/3639611/entries/filter"
@@ -227,6 +230,80 @@ async def test_update_entry_rejected_credentials_name_the_api_key_variable() -> 
 
     assert "HTTP 401" in str(excinfo.value)
     assert API_KEY not in str(excinfo.value)
+
+
+async def test_full_page_reports_more_and_no_total() -> None:
+    full_page = [{"id": entry_id} for entry_id in range(DEFAULT_PAGE_SIZE)]
+
+    async with make_client(lambda request: httpx.Response(200, json=full_page)) as client:
+        page = await client.list_entries("1", limit=DEFAULT_PAGE_SIZE)
+
+    assert page.more is True
+    assert page.total is None
+    assert page.pages_fetched == 1
+
+
+async def test_short_page_clears_more_and_reports_total() -> None:
+    short_page = [{"id": 1}, {"id": 2}]
+
+    async with make_client(lambda request: httpx.Response(200, json=short_page)) as client:
+        page = await client.list_entries("1", limit=10)
+
+    assert page.more is False
+    assert page.total == 2
+
+
+async def test_scan_returns_partial_results_when_capped() -> None:
+    full_page = [{"id": entry_id} for entry_id in range(DEFAULT_PAGE_SIZE)]
+
+    async with make_client(lambda request: httpx.Response(200, json=full_page)) as client:
+        page = await client.scan_entries("1", max_pages=2)
+
+    assert page.truncated is True
+    assert page.pages_fetched == 2
+    assert len(page.entries) == DEFAULT_PAGE_SIZE * 2
+
+
+async def test_scan_is_not_truncated_when_it_ends_early() -> None:
+    async with make_client(lambda request: httpx.Response(200, json=[{"id": 1}])) as client:
+        page = await client.scan_entries("1")
+
+    assert page.truncated is False
+    assert page.pages_fetched == 1
+    assert page.total == 1
+
+
+async def test_get_list_schema_fetches_list_and_elements() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/elements"):
+            return httpx.Response(200, json=[{"uuid": "abc", "name": "Title"}])
+        return httpx.Response(200, json={"id": 1, "name": "Sprint"})
+
+    async with make_client(handler) as client:
+        schema = await client.get_list_schema(1)
+
+    assert schema["list"]["name"] == "Sprint"
+    assert schema["elements"][0]["uuid"] == "abc"
+
+
+async def test_error_names_the_failing_path_and_status() -> None:
+    async with make_client(lambda request: httpx.Response(500, json={})) as client:
+        with pytest.raises(ToolError) as excinfo:
+            await client.get("/lists/1/entries/2")
+
+    message = str(excinfo.value)
+    assert "GET /lists/1/entries/2" in message
+    assert "HTTP 500" in message
+
+
+async def test_missing_resource_names_the_path() -> None:
+    async with make_client(lambda request: httpx.Response(404, json={})) as client:
+        with pytest.raises(ToolError) as excinfo:
+            await client.get("/lists/1/entries/2")
+
+    message = str(excinfo.value)
+    assert "/lists/1/entries/2" in message
+    assert "does not exist" in message
 
 
 @pytest.mark.parametrize("status", [400, 422, 500])
