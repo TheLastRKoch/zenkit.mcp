@@ -35,8 +35,15 @@ Never hand-edit `uv.lock`; change dependencies with `uv add` / `uv add --dev` so
 VERSION                          single source of truth for the project version
 src/server.py         create_server(), HTTP bearer auth, CLI + transports
 src/config.py         Settings/HttpAuthSettings.from_env() and URL validation
-src/zenkit_api.py     ZenkitClient: auth header, error mapping, pagination
-src/tools/zenkit.py   Zenkit tool implementations + register()
+src/zenkit_api.py     ZenkitClient: auth header, error mapping, pagination, bounded scans
+src/resolution.py     list/column/category/stage resolution and the validated filter DSL
+src/dates.py          relative dates, time zones, and local/UTC date forms
+src/workload.py       per-day workload bucketing
+src/tools/zenkit.py   tool facade, TOOLS tuple, and register()
+src/tools/zenkit_lists.py   users, lists, columns, describe
+src/tools/zenkit_entries.py entries, search, duplicates, workload
+src/tools/zenkit_writes.py  create/update/task/batch, dry run, dedupe, idempotency
+src/tools/zenkit_support.py shared schema loading, field preparation, paging helpers
 tests/                           pytest suite using FastMCP's in-memory Client
 scripts/zenkit-mcp.sh            stdio launcher used by project-level MCP config
 .mcp.json                        project-scoped MCP configuration (Copilot CLI)
@@ -61,7 +68,8 @@ openspec/                        OpenSpec specs and in-flight changes
 - **Secrets stay out of results and logs.** Read credentials through `Settings.from_env()`; never echo `ZENKIT_API_KEY`, its fragments, or full request headers.
 - **Never commit credentials to `.mcp.json`.** The project-scoped config launches `scripts/zenkit-mcp.sh`, which resolves `ZENKIT_API_KEY` from the environment or the user's Copilot MCP config and `exec`s the server. Keep the launcher silent on stdout and update it if the entrypoint changes.
 - Load configuration per tool invocation (`Settings.from_env()`), not at import time, so clients and tests can change environment variables without re-importing.
-- Raise `fastmcp.exceptions.ToolError` with an actionable message for expected failures. Do not leak tracebacks, internal paths, or raw exception text to clients.
+- Raise `fastmcp.exceptions.ToolError` with an actionable message for expected failures. Do not leak tracebacks, internal paths, or raw exception text to clients. Resolution failures must name the input path/value and list valid alternatives before any write.
+- Resolve list, column, category, stage, and date references through `src/resolution.py` and `src/dates.py`; never pass caller-supplied column names or filter shapes straight to Zenkit.
 - Name tools with the `zenkit_` prefix and snake_case (for example `zenkit_connection_status`). Write a docstring; FastMCP derives the tool description from it.
 - The scaffold must start and run with no credentials and no outbound network access. Do not add network calls at import or startup time.
 - `.env` is ignored but not auto-loaded; document environment variables in `README.md` instead of adding a dotenv dependency.
@@ -69,7 +77,7 @@ openspec/                        OpenSpec specs and in-flight changes
 ## Adding a tool
 
 1. Implement a typed function in `src/tools/` (one module per Zenkit area) with a docstring describing its purpose. API-backed tools build a `ZenkitClient` from `Settings.from_env()` inside the call and use it as an async context manager; never construct a client at import time.
-2. Register it in that module's `register(mcp)` with `mcp.add_tool(...)`.
+2. Add it to the `TOOLS` tuple in `src/tools/zenkit.py`; `register(mcp)` adds every entry.
 3. Add a test in `tests/` that calls it through FastMCP's in-memory client:
 
    ```python
@@ -84,7 +92,7 @@ openspec/                        OpenSpec specs and in-flight changes
 
 ## Testing rules
 
-- Tests run offline with no Zenkit credentials; clear `ZENKIT_API_KEY` and `ZENKIT_API_BASE_URL` in fixtures when behavior depends on the environment.
+- Tests run offline with no Zenkit credentials; clear `ZENKIT_API_KEY`, `ZENKIT_API_BASE_URL`, and `ZENKIT_TIMEZONE` in fixtures when behavior depends on the environment. Reset the in-process idempotency cache between tests.
 - Prefer testing observable MCP behavior through `Client` over calling internal helpers directly.
 - Assert on values and types that distinguish correct behavior, and cover error paths when a tool can fail.
 - `pytest-asyncio` runs in `auto` mode, so async tests need no marker.
@@ -107,4 +115,4 @@ openspec validate <name> --strict     # validate a change
 
 ## Out of scope for the current tool surface
 
-Entry delete/move/copy, list and column management (create, rename, delete), OAuth flows, webhooks, retries with backoff, response caching, and CI pipelines are intentionally not implemented yet. Container deployment through `Dockerfile` and `docker-compose.yml` is supported. Do not add the rest without an approved OpenSpec change.
+Entry delete/move/copy, list and column management (create, rename, delete), OAuth flows, webhooks, retries with backoff, response caching, and CI pipelines are intentionally not implemented yet. Container deployment through `Dockerfile` and `docker-compose.yml` is supported. Name resolution, date/time-zone handling, validated filters, search, duplicate detection, workload aggregation, batch writes, dry run, dedupe, and best-effort idempotency are part of the current surface; do not drop or bypass them. Do not add the rest without an approved OpenSpec change.

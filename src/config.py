@@ -11,6 +11,7 @@ DEFAULT_API_BASE_URL = "https://zenkit.com/api/v1"
 API_KEY_ENV_VAR = "ZENKIT_API_KEY"
 API_BASE_URL_ENV_VAR = "ZENKIT_API_BASE_URL"
 AUTH_TOKEN_ENV_VAR = "ZENKIT_MCP_AUTH_TOKEN"
+TIMEZONE_ENV_VAR = "ZENKIT_TIMEZONE"
 
 
 class SettingsError(ValueError):
@@ -23,6 +24,7 @@ class Settings:
 
     api_key: str | None
     api_base_url: str
+    timezone: str | None = None
 
     @property
     def configured(self) -> bool:
@@ -35,7 +37,12 @@ class Settings:
         env = os.environ if environ is None else environ
         api_key = env.get(API_KEY_ENV_VAR, "").strip() or None
         api_base_url = env.get(API_BASE_URL_ENV_VAR, "").strip() or DEFAULT_API_BASE_URL
-        return cls(api_key=api_key, api_base_url=validate_api_base_url(api_base_url))
+        timezone = env.get(TIMEZONE_ENV_VAR, "").strip() or None
+        return cls(
+            api_key=api_key,
+            api_base_url=validate_api_base_url(api_base_url),
+            timezone=timezone,
+        )
 
 
 @dataclass(frozen=True)

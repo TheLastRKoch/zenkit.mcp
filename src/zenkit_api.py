@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -15,6 +16,7 @@ API_KEY_HEADER = "Zenkit-API-Key"
 DEFAULT_TIMEOUT_SECONDS = 30.0
 DEFAULT_PAGE_SIZE = 100
 MAX_PAGES = 100
+MAX_SCAN_PAGES = 50
 
 logger = logging.getLogger(__name__)
 
@@ -25,6 +27,17 @@ def missing_api_key_message() -> str:
         f"{API_KEY_ENV_VAR} is not configured. Set {API_KEY_ENV_VAR} to a Zenkit API key "
         "before using Zenkit tools that contact the Zenkit API."
     )
+
+
+@dataclass(frozen=True)
+class EntryPage:
+    """Entries accumulated from one or more pages, with page progress."""
+
+    entries: list[dict[str, Any]] = field(default_factory=list)
+    pages_fetched: int = 0
+    more: bool = False
+    total: int | None = None
+    truncated: bool = False
 
 
 class ZenkitClient:
@@ -90,6 +103,12 @@ class ZenkitClient:
         """Send the supplied column values to an entry and return the updated payload."""
         return await self._request("PUT", f"/lists/{list_id}/entries/{entry_id}", json=dict(fields))
 
+    async def get_list_schema(self, list_id: int | str) -> dict[str, Any]:
+        """Fetch a list and its element definitions in one call path."""
+        list_payload = await self.get(f"/lists/{list_id}")
+        elements = await self.get(f"/lists/{list_id}/elements")
+        return {"list": list_payload, "elements": elements}
+
     async def list_entries(
         self,
         list_id: int | str,
@@ -97,37 +116,104 @@ class ZenkitClient:
         filter: Mapping[str, Any] | None = None,
         limit: int = DEFAULT_PAGE_SIZE,
         skip: int = 0,
-    ) -> list[dict[str, Any]]:
+        max_pages: int | None = None,
+        truncated_ok: bool = False,
+    ) -> EntryPage:
         """Fetch up to ``limit`` entries, accumulating pages of ``skip``-offset results."""
         if limit < 1:
             raise ToolError("limit must be at least 1.")
         if skip < 0:
             raise ToolError("skip must be zero or greater.")
 
+        pages_limit = MAX_PAGES if max_pages is None else max_pages
         page_size = min(limit, DEFAULT_PAGE_SIZE)
         entries: list[dict[str, Any]] = []
         next_skip = skip
+        pages_fetched = 0
 
-        for _ in range(MAX_PAGES):
-            payload: dict[str, Any] = {"limit": page_size, "skip": next_skip}
-            if filter is not None:
-                payload["filter"] = filter
-
-            page = await self.post(f"/lists/{list_id}/entries/filter", json=payload)
-            if not isinstance(page, list) or not all(isinstance(item, dict) for item in page):
-                raise ToolError(
-                    f"Zenkit returned an unexpected payload for the entries of list {list_id}."
-                )
-
+        for _ in range(pages_limit):
+            page = await self._fetch_page(list_id, filter, page_size, next_skip)
+            pages_fetched += 1
             entries.extend(page)
-            if len(page) < page_size or len(entries) >= limit:
-                return entries[:limit]
+
+            if len(page) < page_size:
+                return EntryPage(
+                    entries=entries[:limit],
+                    pages_fetched=pages_fetched,
+                    more=False,
+                    total=skip + len(entries),
+                )
+            if len(entries) >= limit:
+                return EntryPage(
+                    entries=entries[:limit],
+                    pages_fetched=pages_fetched,
+                    more=True,
+                    total=None,
+                )
             next_skip += page_size
 
+        if truncated_ok:
+            return EntryPage(
+                entries=entries[:limit],
+                pages_fetched=pages_fetched,
+                more=True,
+                total=None,
+                truncated=True,
+            )
         raise ToolError(
-            f"Zenkit returned more than {MAX_PAGES} pages of entries for list {list_id}. "
+            f"Zenkit returned more than {pages_limit} pages of entries for list {list_id}. "
             "Narrow the request with a filter or a smaller limit."
         )
+
+    async def scan_entries(
+        self,
+        list_id: int | str,
+        *,
+        filter: Mapping[str, Any] | None = None,
+        max_pages: int | None = None,
+    ) -> EntryPage:
+        """Scan up to ``max_pages`` pages, returning partial results when capped."""
+        pages_limit = MAX_SCAN_PAGES if max_pages is None else max_pages
+        entries: list[dict[str, Any]] = []
+        next_skip = 0
+
+        for page_number in range(1, pages_limit + 1):
+            page = await self._fetch_page(list_id, filter, DEFAULT_PAGE_SIZE, next_skip)
+            entries.extend(page)
+            if len(page) < DEFAULT_PAGE_SIZE:
+                return EntryPage(
+                    entries=entries,
+                    pages_fetched=page_number,
+                    more=False,
+                    total=len(entries),
+                )
+            next_skip += DEFAULT_PAGE_SIZE
+
+        return EntryPage(
+            entries=entries,
+            pages_fetched=pages_limit,
+            more=True,
+            total=None,
+            truncated=True,
+        )
+
+    async def _fetch_page(
+        self,
+        list_id: int | str,
+        filter: Mapping[str, Any] | None,
+        page_size: int,
+        skip: int,
+    ) -> list[dict[str, Any]]:
+        payload: dict[str, Any] = {"limit": page_size, "skip": skip}
+        if filter is not None:
+            payload["filter"] = filter
+
+        page = await self.post(f"/lists/{list_id}/entries/filter", json=payload)
+        if not isinstance(page, list) or not all(isinstance(item, dict) for item in page):
+            raise ToolError(
+                f"Zenkit returned an unexpected payload for the entries of list {list_id}."
+            )
+        return page
 
     def _url(self, path: str) -> str:
         return f"{self._base_url.rstrip('/')}/{path.lstrip('/')}"
@@ -170,7 +256,7 @@ class ZenkitClient:
         if status == 404:
             raise ToolError(
                 f"Zenkit returned HTTP 404 for {method} {path}: the requested resource does "
-                "not exist. Check the id and try again."
+                "not exist. Check the list or entry id and try again."
             )
         if response.is_error:
             raise ToolError(

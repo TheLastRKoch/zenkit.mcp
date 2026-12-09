@@ -7,6 +7,7 @@ from config import (
     API_KEY_ENV_VAR,
     AUTH_TOKEN_ENV_VAR,
     DEFAULT_API_BASE_URL,
+    TIMEZONE_ENV_VAR,
     HttpAuthSettings,
     Settings,
     SettingsError,
@@ -114,3 +115,23 @@ def test_settings_are_immutable() -> None:
 
     with pytest.raises(AttributeError):
         settings.api_key = "other"  # type: ignore[misc]
+
+
+def test_timezone_defaults_to_absent() -> None:
+    assert Settings.from_env({}).timezone is None
+
+
+def test_timezone_is_read_from_the_environment() -> None:
+    settings = Settings.from_env({TIMEZONE_ENV_VAR: " America/Denver "})
+
+    assert settings.timezone == "America/Denver"
+
+
+def test_blank_timezone_is_treated_as_absent() -> None:
+    assert Settings.from_env({TIMEZONE_ENV_VAR: "   "}).timezone is None
+
+
+def test_invalid_timezone_is_not_rejected_by_settings() -> None:
+    settings = Settings.from_env({TIMEZONE_ENV_VAR: "Mars/Olympus"})
+
+    assert settings.timezone == "Mars/Olympus"

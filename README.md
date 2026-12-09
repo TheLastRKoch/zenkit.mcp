@@ -82,6 +82,37 @@ Both entries launch `scripts/zenkit-mcp.sh`, which runs `uv run zenkit-mcp` from
 
 Because a project-level entry shadows a same-named user-level entry, the launcher performs that key lookup itself. Clients that only read user-level configuration can keep using the JSON above with an explicit `env` block.
 
+#### User-level configuration for any working directory
+
+Project-level configuration only applies when the client's workspace contains this repository. To use the server from any directory, register the launcher at user scope. It resolves the repository path itself, so the client's working directory does not matter:
+
+```bash
+copilot mcp add zenkit -- bash /absolute/path/to/zenkit.mcp/scripts/zenkit-mcp.sh
+```
+
+For JSON-based clients, use the same absolute launcher path:
+
+```json
+{
+  "mcpServers": {
+    "zenkit": {
+      "command": "bash",
+      "args": ["/absolute/path/to/zenkit.mcp/scripts/zenkit-mcp.sh"]
+    }
+  }
+}
+```
+
+Alternatively, run the server over HTTP and register the endpoint with its bearer token:
+
+```bash
+export ZENKIT_MCP_AUTH_TOKEN="$(openssl rand -hex 32)"
+uv run zenkit-mcp --transport http --host 127.0.0.1 --port 9010
+copilot mcp add --transport http --header "Authorization: Bearer $ZENKIT_MCP_AUTH_TOKEN" zenkit http://127.0.0.1:9010/mcp
+```
+
+The launcher never stores the key in the repository: it uses `ZENKIT_API_KEY` when exported and otherwise the key in the user's `~/.copilot/mcp-config.json`.
+
 ## Running in Docker
 
 Build the image from the repository root:
@@ -142,35 +173,108 @@ VS Code (`.vscode/mcp.json`):
 
 ## Tools
 
-All tools use the `zenkit_` prefix. API-backed tools read `ZENKIT_API_KEY` and `ZENKIT_API_BASE_URL` from the environment on every call, attach the key as the `Zenkit-API-Key` header, and fail with an error naming `ZENKIT_API_KEY` when no key is configured.
+All tools use the `zenkit_` prefix. API-backed tools read `ZENKIT_API_KEY`, `ZENKIT_API_BASE_URL`, and the optional `ZENKIT_TIMEZONE` from the environment on every call, attach the key as the `Zenkit-API-Key` header, and fail with an error naming `ZENKIT_API_KEY` when no key is configured.
 
 | Tool | Parameters | Returns |
 | --- | --- | --- |
 | `zenkit_connection_status` | — | Configuration state and the effective base URL; makes no network calls. |
 | `zenkit_get_current_user` | — | The authenticated user's identity; validates the configured key. |
-| `zenkit_list_lists` | — | Accessible lists, each with `id`, `name`, and workspace context. |
-| `zenkit_get_list` | `list_id` | A single list's details. |
-| `zenkit_list_columns` | `list_id` | The list's columns, each with `id`, `uuid`, `name`, `data_type`, and `resource_role`. |
-| `zenkit_get_entries` | `list_id`, `filter=None`, `limit=100`, `skip=0` | Entries, each with `id`, `uuid`, and `fields`. |
-| `zenkit_get_entry` | `list_id`, `entry_id` | A single entry. |
-| `zenkit_create_entry` | `list_id`, `fields` | The created entry's `id`, `uuid`, and `fields`. |
-| `zenkit_update_entry` | `list_id`, `entry_id`, `fields` | The updated entry's `id`, `uuid`, and `fields`. |
+| `zenkit_list_lists` | — | Accessible lists with `id`, `name`, `short_id`, and workspace context. |
+| `zenkit_get_list` | `list_id` | A list summary resolved from an id, shortId, or unique name. |
+| `zenkit_describe_list` | `list_id` | Columns with uuid/name/type/field key, category ids and names, Stage options, and an example payload. |
+| `zenkit_list_columns` | `list_id` | Columns with `id`, `uuid`, `name`, `data_type`, `resource_role`, and categories. |
+| `zenkit_get_entries` | `list_id`, `filter=None`, `limit=100`, `skip=0`, `cursor=None`, `timezone=None`, `due_from`, `due_to`, `due_on`, `has_time`, `date_column` | `items` plus `page` metadata; entries carry `list_id`, `entry_id`, `fields`, and `dates`. |
+| `zenkit_get_entry` | `list_id`, `entry_id`, `timezone=None` | One namespaced entry with local and UTC date forms. |
+| `zenkit_search_entries` | `query`, `lists=None`, `list_id=None`, `mode="contains"`, `limit=50`, `cursor=None`, `timezone=None` | Title matches with list name, namespaced identity, and page metadata. |
+| `zenkit_find_duplicates` | `list_id`, `column=None`, `limit=100`, `timezone=None` | Groups of entries sharing a normalized title (and optional column value). |
+| `zenkit_sum_workload_by_day` | `list_id`, `date_column=None`, `due_from`, `due_to`, `due_on`, `has_time`, `timezone=None` | Per-day seconds, minutes, hours, and entry counts plus `truncated`. |
+| `zenkit_create_task` | `title`, `list`, `due_date="today"`, `start=None`, `end=None`, `timezone=None`, `tags=None`, `stage=None`, `fields=None`, `dry_run=False`, `dedupe_on=None`, `idempotency_key=None` | The created entry and every resolved value, in one call. |
+| `zenkit_create_entry` | `list_id`, `fields`, `timezone=None`, `stage=None`, `stage_column=None`, `dry_run=False`, `dedupe_on=None`, `idempotency_key=None` | The created entry with resolved fields and namespaced identity. |
+| `zenkit_update_entry` | `list_id`, `entry_id`, `fields`, `timezone=None`, `stage=None`, `stage_column=None`, `dry_run=False` | The updated entry with resolved fields. |
+| `zenkit_batch_create_entries` | `list_id`, `items`, `dry_run=False`, `stop_on_error=False`, `dedupe_on=None`, `timezone=None`, `idempotency_key=None` | One result per item plus a summary. |
+| `zenkit_batch_update_entries` | `list_id`, `updates`, `dry_run=False`, `stop_on_error=False`, `timezone=None`, `idempotency_key=None` | One result per update plus a summary. |
+
+`list_id` and every `list` parameter accept Zenkit's numeric id, a list shortId, or a unique case-insensitive name. Duplicate names are rejected with each candidate's id, shortId, and workspace, so use the id or shortId to disambiguate. `entry_id` is always namespaced with `list_id`: Zenkit entry ids are only unique inside their list.
 
 `zenkit_get_current_user` projects Zenkit's user payload onto these identity fields: `id`, `uuid`, `username`, `displayname`, `fullname`, `emails`, `imageLink`, `created_at`, `last_login`, `last_seen`, and `organizationId`. Every other upstream field is dropped, and any field whose name denotes a credential (`key`, `apiKey`/`api_key`, `token`, `secret`, or `password`) is removed recursively, so the configured API key never appears in a tool result.
 
-`list_id` and `entry_id` accept Zenkit's numeric and short string identifiers.
+### Column names, categories, and stages
 
-Zenkit keys custom column values as `<element-uuid>_<dataType>`, for example `c0148d60-c58a-4e17-89b6-3f5cc0c0785b_text`. Entry tools return those pairs under `fields`, and `zenkit_create_entry` accepts them verbatim:
+Zenkit stores custom values under `<element-uuid>_<dataType>`, for example `c0148d60-c58a-4e17-89b6-3f5cc0c0785b_text`. Raw keys still work, but create and update tools also accept column names, and categories columns accept category names:
 
 ```json
-{"list_id": 3639611, "fields": {"c0148d60-c58a-4e17-89b6-3f5cc0c0785b_text": "Testing API"}}
+{
+  "list_id": "Sprint",
+  "fields": {"Title": "Testing API", "Due": "today", "Tags": ["Security & Compliance"]},
+  "stage": "Doing"
+}
 ```
 
-`zenkit_update_entry` accepts the same key/value shape and sends only the supplied keys, so every other column keeps its current value; send `null` to clear one. Zenkit distinguishes date-only values from timed slots: to schedule an entry at a specific time, send the date value together with its `<element-uuid>_hasTime` flag set to `true` and its `<element-uuid>_endDate` in the same call.
+Resolution happens before any request. An unknown column, category, stage, list, date, or filter value fails with an error that names the offending input and lists valid alternatives, so a typo can no longer create an empty field. `zenkit_describe_list` is the fastest way to discover valid names, field keys, and Stage options.
 
-Use `zenkit_list_columns` to map an element's `uuid` and `data_type` to a human-readable column name. `data_type` is derived from the element definition: it is Zenkit's own type when the element reports one, otherwise the value-type key inside its `businessData` (`text`, `date`, `categories`, `persons`, `files`, `number`, `references`, `link`, or `checked`). System columns such as Created or Last Updated carry no value payload and report `null` rather than a guessed type.
+`stage` targets the column named `Stage` by default; use `stage_column` for another categories column. Omitting `stage` leaves Zenkit's default stage untouched.
 
-`zenkit_get_entries` passes `filter` through to Zenkit verbatim. `limit` is the maximum number of entries to return; larger values are fetched in pages of 100 internally, and `skip` offsets the first returned entry.
+### Dates and time zones
+
+Date inputs accept relative tokens (`today`, `tomorrow`, `yesterday`, `now`), signed day/week offsets (`+3d`, `-2w`), ISO dates, and ISO datetimes. `timezone` accepts IANA names (`America/Denver`) and fixed offsets (`UTC-06:00`, `GMT-6`); when omitted, `ZENKIT_TIMEZONE` is used, then UTC.
+
+Writes convert a date into Zenkit's epoch representation with its `hasTime`, `endDate`, and `duration` companions; `start`/`end` (`HH:MM`) schedule a timed slot. Read results keep the raw value in `fields` and add `dates` with local and UTC forms, so the same entry can be read in the caller's zone without losing the stored value.
+
+### Filters
+
+`filter` maps a column name to exactly one operator object:
+
+```json
+{"filter": {"Title": {"contains": "api"}, "Tags": {"has_any": ["Backend"]}, "Due": {"on": "today"}}}
+```
+
+| Data type | Operators |
+| --- | --- |
+| text | `equals`, `contains`, `starts_with` |
+| categories | `in`, `has_any` (category names or ids) |
+| date | `on`, `after`, `before`, `between` (`[from, to]`), `with_time` |
+| number | `eq`, `gt`, `gte`, `lt`, `lte` |
+| checked | `is` |
+
+Conditions are ANDed. Text matching is case-insensitive, and date operators compare local calendar days in the query zone. Unknown columns, unsupported operators, and wrong-shaped values are rejected before the request. The first-class `due_from`, `due_to`, `due_on`, and `has_time` parameters compile into the same predicate; `due_on` and `due_to` are inclusive local days.
+
+Filters and date filters are evaluated by the server. When Zenkit can express a condition natively, it is also sent upstream; otherwise the server evaluates it over a bounded scan and reports `page.truncated` when the scan cap is reached. Use a narrower filter or a smaller limit when `truncated` is true.
+
+### Pagination
+
+Paged tools return an envelope rather than a bare list:
+
+```json
+{"items": [...], "page": {"returned": 100, "limit": 100, "skip": 0, "total": null, "next_cursor": "…", "truncated": false, "pages_fetched": 1}}
+```
+
+Zenkit returns at most 100 entries per request, so larger limits are fetched sequentially: a 5000-entry scan is about 50 requests. The server does not retry automatically; a rate-limited or failed request is surfaced as a tool error so the caller can narrow the query or retry later. This envelope replaced the earlier bare-list result, so a client that indexed straight into the response must read `items` instead. `total` is reported only when the requested window completed a scan; `next_cursor` resumes from the last returned entry and is refused if reused with a different query. `truncated` marks a bounded search or aggregation that stopped at its page cap.
+
+### Dashboard writes
+
+`zenkit_create_task` collapses list lookup, column discovery, category lookup, and date math into one call. Example, with `ZENKIT_TIMEZONE=GMT-6`:
+
+```json
+{
+  "title": "Review security findings",
+  "list": "Security",
+  "due_date": "today",
+  "start": "07:00",
+  "end": "08:00",
+  "tags": ["Security & Compliance"],
+  "stage": "Todo"
+}
+```
+
+Every write accepts `dry_run`, which resolves and validates the payload and returns the values it would store without sending a create or update. `dedupe_on` skips a create when an existing entry matches every named column and returns it with `status: "skipped"`. `idempotency_key` returns the original result for a repeated key; this guarantee is best effort and lasts only for the running server process. Batch tools report one result per item (`created`, `updated`, `skipped`, `failed`, or `not_attempted`), continue past failures unless `stop_on_error` is set, and have no rollback — Zenkit has no batch endpoint.
+
+### Data-model caveats
+
+- **Duplicate list names are common.** Resolution refuses an ambiguous name and lists candidates; keep a list's id or shortId when automating.
+- **Ids are not global.** A list id only identifies a list, and an entry id only identifies an entry within its list; always pass both.
+- **Project and Tags are inconsistent across lists.** Some lists call the categories column `Project`, others `Tags`, and some have neither. Use `zenkit_describe_list` rather than assuming a name.
+- **Workload on range tasks is split.** A timed task spanning several days contributes only the overlapping time to each day; a date-only entry contributes its stored duration or is counted in `entries_without_duration`. For example, a 1-hour and a 1.5-hour timed entry on the same day report `seconds: 9000` and `hours: 2.5`.
+- **A full scan costs requests.** 100 entries per request means a broad search, duplicate check, or workload report can take many calls; check `page.truncated` and `pages_fetched`.
 
 ## Configuration
 
@@ -181,6 +285,7 @@ The server reads Zenkit configuration from environment variables:
 | `ZENKIT_API_KEY` | Yes, for API-backed tools | — | Zenkit API key. It is sent only as the `Zenkit-API-Key` header and is never returned or logged. |
 | `ZENKIT_API_BASE_URL` | No | `https://zenkit.com/api/v1` | Base URL for the Zenkit API. Must be an absolute HTTPS URL; plaintext URLs are rejected so the API key is never sent unencrypted. |
 | `ZENKIT_MCP_AUTH_TOKEN` | Yes, for HTTP on a non-loopback host | — | Bearer token that clients must send to the Streamable HTTP endpoint. It is never logged or returned. |
+| `ZENKIT_TIMEZONE` | No | `UTC` | Default zone for relative dates and local/UTC date reporting. Accepts an IANA name, `UTC±HH:MM`, or `GMT±H`. |
 
 The `zenkit_connection_status` tool reports whether a key is configured and which base URL is in effect, without contacting Zenkit:
 
@@ -198,8 +303,15 @@ Every other API-backed tool sends requests to the configured base URL. A missing
 ```
 src/server.py         create_server(), module-level mcp, CLI + transports
 src/config.py         environment settings and URL validation
-src/zenkit_api.py     ZenkitClient: auth header, error mapping, pagination
-src/tools/zenkit.py   Zenkit tools and registration
+src/zenkit_api.py     ZenkitClient: auth header, error mapping, pagination, bounded scans
+src/resolution.py     list/column/category/stage resolution and the validated filter DSL
+src/dates.py          relative dates, time zones, and local/UTC date forms
+src/workload.py       per-day workload bucketing
+src/tools/zenkit.py   tool facade and registration
+src/tools/zenkit_lists.py   users, lists, columns, and zenkit_describe_list
+src/tools/zenkit_entries.py entries, search, duplicates, and workload tools
+src/tools/zenkit_writes.py  create/update/task/batch tools, dry run, dedupe, idempotency
+src/tools/zenkit_support.py shared schema loading, field preparation, and paging helpers
 tests/                           pytest suite (in-memory MCP client, mocked HTTP)
 scripts/zenkit-mcp.sh            stdio launcher used by project-level MCP config
 .mcp.json                        project-scoped MCP server configuration
@@ -232,15 +344,18 @@ The project version lives in `VERSION`, which `pyproject.toml` reads dynamically
 - **Environment changes are not picked up** — configuration is read per tool call, but clients launch the server with their own environment; restart the client session after changing variables in its `env` block.
 - **Streamable HTTP does not respond** — confirm the server is bound to the expected host/port and start it with `--transport http`; the default transport is stdio.
 - **HTTP requests return `401`** — the client is not sending the configured bearer token; send `Authorization: Bearer <token>` using the same value as `ZENKIT_MCP_AUTH_TOKEN`.
+- **A list name is rejected as ambiguous** — duplicate list names are common; pass the numeric id or shortId from the error candidates.
+- **A scan reports `truncated: true`** — the bounded scan hit its page cap; narrow the filter or query a smaller range and check `pages_fetched` for the request cost.
+- **Writes fail with an unknown column or category** — run `zenkit_describe_list` and use one of the reported names, or the raw `<uuid>_<dataType>` key.
 - **`Refusing to serve HTTP` on startup** — a non-loopback host was selected without `ZENKIT_MCP_AUTH_TOKEN`; set the token or bind `127.0.0.1`.
 
 ## Scope
 
-The server covers reading Zenkit users, lists, columns, and entries, plus creating and updating entries, through the Zenkit REST API. The following remain out of scope until later changes:
+The server covers reading Zenkit users, lists, columns, and entries; resolving names, categories, stages, and relative dates; filtered and paged queries; title search and duplicate detection; workload aggregation; and single or batch creates and updates (including dry run, dedupe, and best-effort idempotency). The following remain out of scope until later changes:
 
 - Deleting, moving, or copying entries
 - Creating, renaming, or deleting lists and columns
 - OAuth flows, webhooks, retries with backoff, and response caching
 - CI pipelines and registry publishing (building and running the container is covered in [Running in Docker](#running-in-docker))
 
-Today it provides the server runtime with optional bearer-token authentication for HTTP, a container deployment, the credential-safe `zenkit_connection_status` tool, eight API-backed tools for users, lists, columns, and entries, an offline test suite, linting, and documentation.
+Today it provides the server runtime with optional bearer-token authentication for HTTP, a container deployment, the credential-safe `zenkit_connection_status` tool, sixteen API-backed tools for users, lists, columns, entries, queries, writes, and workload, an offline test suite, linting, and documentation.
