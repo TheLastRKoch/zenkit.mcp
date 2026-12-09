@@ -1,0 +1,28 @@
+{
+  "method": "POST",
+  "path": "/lists/3931055/entries/filter",
+  "body": {
+    "limit": 1,
+    "skip": 0,
+    "filter": {
+      "AND": {
+        "TERMS": [
+          {
+            "elementId": 44805842,
+            "modus": "contains",
+            "text": "Chainguard"
+          }
+        ]
+      }
+    }
+  },
+  "status": 200,
+  "response": [
+    {
+      "id": 1,
+      "uuid": "recorded-entry",
+      "d6723bac-9705-4f92-ba79-d749278ea2d6_text": "Chainguard: Network Inventory-Transformer",
+      "updated_at": "2026-12-09T12:00:00.000Z"
+    }
+  ]
+}

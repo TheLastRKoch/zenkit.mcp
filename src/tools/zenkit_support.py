@@ -6,16 +6,17 @@ import base64
 import hashlib
 import json
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import date
 from typing import Any
 
 from fastmcp.exceptions import ToolError
 
+from cache import CacheResult, caches_for
 from config import Settings
 from dates import DateResolutionError, ResolvedDate, parse_zone, resolve_date
 from resolution import ListRef, ListSchema, ResolutionError, resolve_list_reference
-from zenkit_api import ZenkitClient
+from zenkit_api import EntryPage, ZenkitClient
 
 
 async def accessible_lists(client: ZenkitClient) -> list[dict[str, Any]]:
@@ -43,8 +44,8 @@ async def accessible_lists(client: ZenkitClient) -> list[dict[str, Any]]:
     return lists
 
 
-async def load_schema(client: ZenkitClient, reference: Any) -> ListSchema:
-    """Resolve a list reference and load its columns and categories."""
+async def load_schema(client: ZenkitClient, reference: Any, *, refresh: bool = False) -> ListSchema:
+    """Resolve a list reference and load its columns and categories through the cache."""
     list_ref: ListRef | None = None
     list_id = reference
     text = str(reference).strip() if isinstance(reference, (str, int)) else ""
@@ -52,19 +53,118 @@ async def load_schema(client: ZenkitClient, reference: Any) -> ListSchema:
         list_ref = resolve_list_reference(reference, await accessible_lists(client))
         list_id = list_ref.id
 
-    payload = await client.get_list_schema(list_id)
-    list_payload = payload.get("list")
-    elements = payload.get("elements")
-    if not isinstance(list_payload, Mapping) or not isinstance(elements, list):
-        raise ToolError(f"Zenkit returned an unexpected schema for list {list_id}.")
+    schema_cache, _ = caches_for(Settings.from_env())
+    key = (client.base_url, "schema", str(list_id))
 
-    merged = dict(list_payload)
-    if list_ref is not None:
-        merged.setdefault("name", list_ref.name)
-        merged.setdefault("shortId", list_ref.short_id)
-        merged.setdefault("workspaceId", list_ref.workspace_id)
-        merged.setdefault("workspaceName", list_ref.workspace_name)
-    return ListSchema.from_payload(merged, elements)
+    async def loader() -> ListSchema:
+        payload = await client.get_list_schema(list_id)
+        list_payload = payload.get("list")
+        elements = payload.get("elements")
+        if not isinstance(list_payload, Mapping) or not isinstance(elements, list):
+            raise ToolError(f"Zenkit returned an unexpected schema for list {list_id}.")
+
+        merged = dict(list_payload)
+        if list_ref is not None:
+            merged.setdefault("name", list_ref.name)
+            merged.setdefault("shortId", list_ref.short_id)
+            merged.setdefault("workspaceId", list_ref.workspace_id)
+            merged.setdefault("workspaceName", list_ref.workspace_name)
+        return ListSchema.from_payload(merged, elements)
+
+    result = await schema_cache.get_or_load(key, loader, refresh=refresh)
+    return replace(result.value, cache_meta=result.metadata(pages_fetched=2))
+
+
+def invalidate_entries(client: ZenkitClient, list_id: Any) -> None:
+    """Drop cached entry pages and scans for one list after a successful write."""
+    _, entries_cache = caches_for(Settings.from_env())
+    base = client.base_url
+    target = str(list_id)
+    entries_cache.invalidate_where(
+        lambda key: key[0] == base and key[1] in {"entries", "page", "query"} and key[2] == target
+    )
+
+
+async def cached_page(
+    client: ZenkitClient,
+    list_id: Any,
+    *,
+    limit: int,
+    skip: int,
+    refresh: bool = False,
+) -> tuple[EntryPage, CacheResult]:
+    """Return one page of entries, reusing the page cache when fresh."""
+    _, entries_cache = caches_for(Settings.from_env())
+    key = (client.base_url, "page", str(list_id), limit, skip)
+    result = await entries_cache.get_or_load(
+        key,
+        lambda: client.query_entries(list_id, limit=limit, skip=skip),
+        refresh=refresh,
+    )
+    return result.value, result
+
+
+async def cached_scan(
+    client: ZenkitClient,
+    list_id: Any,
+    *,
+    refresh: bool = False,
+) -> tuple[EntryPage, CacheResult]:
+    """Return a complete entry scan, reusing the scan cache when fresh."""
+    _, entries_cache = caches_for(Settings.from_env())
+    key = (client.base_url, "entries", str(list_id))
+    result = await entries_cache.get_or_load(
+        key,
+        lambda: client.query_entries(list_id, scan=True),
+        refresh=refresh,
+    )
+    return result.value, result
+
+
+async def cached_query(
+    client: ZenkitClient,
+    list_id: Any,
+    *,
+    terms: list[dict[str, Any]],
+    digest: str,
+    limit: int,
+    skip: int,
+    refresh: bool = False,
+) -> tuple[EntryPage, CacheResult]:
+    """Return a server-filtered page, cached by list and filter digest."""
+    _, entries_cache = caches_for(Settings.from_env())
+    key = (client.base_url, "query", str(list_id), digest, limit, skip)
+    result = await entries_cache.get_or_load(
+        key,
+        lambda: client.query_entries(list_id, terms=terms, limit=limit, skip=skip),
+        refresh=refresh,
+    )
+    return result.value, result
+
+
+async def cached_filtered_scan(
+    client: ZenkitClient,
+    list_id: Any,
+    *,
+    terms: list[dict[str, Any]],
+    digest: str,
+    refresh: bool = False,
+) -> tuple[EntryPage, CacheResult]:
+    """Return a server-narrowed full scan, cached by list and filter digest."""
+    _, entries_cache = caches_for(Settings.from_env())
+    key = (client.base_url, "query", str(list_id), digest, "scan")
+    result = await entries_cache.get_or_load(
+        key,
+        lambda: client.query_entries(list_id, terms=terms, scan=True),
+        refresh=refresh,
+    )
+    return result.value, result
+
+
+def query_digest(value: Any) -> str:
+    """Return a short stable digest for a query payload."""
+    raw = json.dumps(value, sort_keys=True, default=str, separators=(",", ":")).encode()
+    return hashlib.sha256(raw).hexdigest()[:16]
 
 
 def list_summary(schema: ListSchema) -> dict[str, Any]:
@@ -258,6 +358,9 @@ def page_metadata(
     next_cursor: str | None,
     truncated: bool,
     pages_fetched: int,
+    cache: dict[str, Any] | None = None,
+    filter_mode: str = "none",
+    incremental_mode: str | None = None,
 ) -> dict[str, Any]:
     """Build the shared page metadata block."""
     return {
@@ -268,6 +371,9 @@ def page_metadata(
         "next_cursor": next_cursor,
         "truncated": truncated,
         "pages_fetched": pages_fetched,
+        "cache": cache or {"source": "api", "age_seconds": 0.0, "pages_fetched": pages_fetched},
+        "filter_mode": filter_mode,
+        "incremental_mode": incremental_mode,
     }
 
 
@@ -280,6 +386,7 @@ def filter_conditions(
     has_time: Any = None,
     date_column: str | None = None,
     zone: Any,
+    range_aware: bool = False,
 ) -> list[Any]:
     """Build the first-class date filter conditions for a query."""
     if due_from is None and due_to is None and due_on is None and has_time is None:
@@ -292,7 +399,9 @@ def filter_conditions(
     try:
         if due_on is not None:
             day = date.fromisoformat(resolve_date(due_on, zone).local_start[:10])
-            conditions.append(Condition(column=column, operator="on", value=day))
+            conditions.append(
+                Condition(column=column, operator="on", value=day, range_aware=range_aware)
+            )
         start: date | None = None
         end: date | None = None
         if due_from is not None:
@@ -310,6 +419,7 @@ def filter_conditions(
                 column=column,
                 operator="between",
                 value=(start or date.min, end or date.max),
+                range_aware=range_aware,
             )
         )
     if has_time is not None:
@@ -345,15 +455,21 @@ def select_date_column(schema: ListSchema, date_column: str | None) -> Any:
 __all__ = [
     "PreparedFields",
     "accessible_lists",
+    "cached_page",
+    "cached_filtered_scan",
+    "cached_query",
+    "cached_scan",
     "select_date_column",
     "apply_resolution",
     "enrich_item",
     "entry_identity",
     "filter_conditions",
+    "invalidate_entries",
     "list_summary",
     "load_schema",
     "page_metadata",
     "prepare_fields",
+    "query_digest",
     "query_cursor",
     "read_cursor",
     "resolution_zone",

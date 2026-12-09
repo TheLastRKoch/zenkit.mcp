@@ -18,6 +18,7 @@ from tools.zenkit_support import (
     apply_resolution,
     enrich_item,
     entry_identity,
+    invalidate_entries,
     list_summary,
     load_schema,
     prepare_fields,
@@ -147,6 +148,7 @@ async def zenkit_update_entry(
 
         payload = await client.update_entry(schema.id, entry_id, prepared.fields)
 
+    invalidate_entries(client, schema.id)
     entry = expect(payload, dict, f"entry {entry_id} in list {schema.id}")
     result = enrich_item(entry_identity(entry, schema.id), schema, zone)
     result.update({"status": "updated", "resolved": _resolution_report(schema, prepared)})
@@ -242,6 +244,7 @@ async def zenkit_batch_update_entries(
                         results.append({"index": index, **_preview(schema, prepared)})
                         continue
                     payload = await client.update_entry(schema.id, entry_id, prepared.fields)
+                    invalidate_entries(client, schema.id)
                     entry = expect(payload, dict, f"entry {entry_id} in list {schema.id}")
                     result = enrich_item(entry_identity(entry, schema.id), schema, zone)
                     result.update(
@@ -364,6 +367,7 @@ async def _create_prepared(
         return _preview(schema, prepared)
 
     payload = await client.post(f"/lists/{schema.id}/entries", json=prepared.fields)
+    invalidate_entries(client, schema.id)
     entry = expect(payload, dict, f"the entry created in list {schema.id}")
     result = enrich_item(entry_identity(entry, schema.id), schema, zone)
     result.update({"status": status, "resolved": _resolution_report(schema, prepared)})

@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 import httpx
@@ -19,6 +20,41 @@ MAX_PAGES = 100
 MAX_SCAN_PAGES = 50
 
 logger = logging.getLogger(__name__)
+
+# Confirmed from a live list: AND.TERMS with elementId/modus/text filters text fields.
+FILTER_TERM_MODES = {
+    "equals": "equals",
+    "contains": "contains",
+    "starts_with": "startsWith",
+    "ends_with": "endsWith",
+    "is_empty": "isEmpty",
+}
+_filter_contract_available = True
+
+
+class ZenkitHTTPError(ToolError):
+    """A Zenkit HTTP status surfaced as a tool error with the status attached."""
+
+    def __init__(self, message: str, status: int) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def filter_contract_available() -> bool:
+    """Whether the confirmed server-side filter contract may still be sent."""
+    return _filter_contract_available
+
+
+def disable_filter_contract() -> None:
+    """Stop sending server-side filters after an upstream rejection."""
+    global _filter_contract_available
+    _filter_contract_available = False
+
+
+def reset_filter_contract() -> None:
+    """Restore the confirmed filter contract (used by tests)."""
+    global _filter_contract_available
+    _filter_contract_available = True
 
 
 def missing_api_key_message() -> str:
@@ -38,6 +74,7 @@ class EntryPage:
     more: bool = False
     total: int | None = None
     truncated: bool = False
+    filter_mode: str = "none"
 
 
 class ZenkitClient:
@@ -56,7 +93,13 @@ class ZenkitClient:
         self._base_url = settings.api_base_url
         self._transport = transport
         self._timeout = timeout
+        self._max_concurrency = max(1, settings.max_concurrency)
         self._http: httpx.AsyncClient | None = None
+
+    @property
+    def base_url(self) -> str:
+        """The configured API base URL, used as a cache namespace."""
+        return self._base_url
 
     @classmethod
     def from_env(
@@ -119,7 +162,7 @@ class ZenkitClient:
         max_pages: int | None = None,
         truncated_ok: bool = False,
     ) -> EntryPage:
-        """Fetch up to ``limit`` entries, accumulating pages of ``skip``-offset results."""
+        """Fetch up to ``limit`` entries, accumulating pages in bounded windows."""
         if limit < 1:
             raise ToolError("limit must be at least 1.")
         if skip < 0:
@@ -130,13 +173,35 @@ class ZenkitClient:
         entries: list[dict[str, Any]] = []
         next_skip = skip
         pages_fetched = 0
+        first = True
 
-        for _ in range(pages_limit):
-            page = await self._fetch_page(list_id, filter, page_size, next_skip)
-            pages_fetched += 1
-            entries.extend(page)
-
-            if len(page) < page_size:
+        while pages_fetched < pages_limit:
+            remaining_pages = pages_limit - pages_fetched
+            remaining_entries = max(1, limit - len(entries))
+            window = max(
+                1,
+                min(
+                    self._max_concurrency if not first else 1,
+                    remaining_pages,
+                    (remaining_entries + page_size - 1) // page_size,
+                ),
+            )
+            skips = [next_skip + index * page_size for index in range(window)]
+            pages = await asyncio.gather(
+                *(self._fetch_page(list_id, filter, page_size, item) for item in skips)
+            )
+            first = False
+            finished = False
+            for item_skip, page in zip(skips, pages, strict=True):
+                pages_fetched += 1
+                entries.extend(page)
+                next_skip = item_skip + page_size
+                if len(page) < page_size:
+                    finished = True
+                    break
+                if len(entries) >= limit:
+                    break
+            if finished:
                 return EntryPage(
                     entries=entries[:limit],
                     pages_fetched=pages_fetched,
@@ -150,7 +215,6 @@ class ZenkitClient:
                     more=True,
                     total=None,
                 )
-            next_skip += page_size
 
         if truncated_ok:
             return EntryPage(
@@ -172,22 +236,36 @@ class ZenkitClient:
         filter: Mapping[str, Any] | None = None,
         max_pages: int | None = None,
     ) -> EntryPage:
-        """Scan up to ``max_pages`` pages, returning partial results when capped."""
+        """Scan up to ``max_pages`` pages concurrently, returning partial results when capped."""
         pages_limit = MAX_SCAN_PAGES if max_pages is None else max_pages
         entries: list[dict[str, Any]] = []
         next_skip = 0
+        pages_fetched = 0
+        first = True
 
-        for page_number in range(1, pages_limit + 1):
-            page = await self._fetch_page(list_id, filter, DEFAULT_PAGE_SIZE, next_skip)
-            entries.extend(page)
-            if len(page) < DEFAULT_PAGE_SIZE:
+        while pages_fetched < pages_limit:
+            remaining_pages = pages_limit - pages_fetched
+            window = max(1, min(self._max_concurrency if not first else 1, remaining_pages))
+            skips = [next_skip + index * DEFAULT_PAGE_SIZE for index in range(window)]
+            pages = await asyncio.gather(
+                *(self._fetch_page(list_id, filter, DEFAULT_PAGE_SIZE, item) for item in skips)
+            )
+            first = False
+            finished = False
+            for item_skip, page in zip(skips, pages, strict=True):
+                pages_fetched += 1
+                entries.extend(page)
+                next_skip = item_skip + DEFAULT_PAGE_SIZE
+                if len(page) < DEFAULT_PAGE_SIZE:
+                    finished = True
+                    break
+            if finished:
                 return EntryPage(
                     entries=entries,
-                    pages_fetched=page_number,
+                    pages_fetched=pages_fetched,
                     more=False,
                     total=len(entries),
                 )
-            next_skip += DEFAULT_PAGE_SIZE
 
         return EntryPage(
             entries=entries,
@@ -196,6 +274,49 @@ class ZenkitClient:
             total=None,
             truncated=True,
         )
+
+    async def query_entries(
+        self,
+        list_id: int | str,
+        *,
+        terms: Sequence[Mapping[str, Any]] | None = None,
+        limit: int = DEFAULT_PAGE_SIZE,
+        skip: int = 0,
+        max_pages: int | None = None,
+        truncated_ok: bool = False,
+        scan: bool = False,
+    ) -> EntryPage:
+        """Run an entry query, using the confirmed text filter when possible."""
+        payload = {"AND": {"TERMS": list(terms)}} if terms and filter_contract_available() else None
+        try:
+            page = (
+                await self.scan_entries(list_id, filter=payload, max_pages=max_pages)
+                if scan
+                else await self.list_entries(
+                    list_id,
+                    filter=payload,
+                    limit=limit,
+                    skip=skip,
+                    max_pages=max_pages,
+                    truncated_ok=truncated_ok,
+                )
+            )
+        except ZenkitHTTPError as exc:
+            if payload is None or exc.status not in {400, 422}:
+                raise
+            disable_filter_contract()
+            logger.info("Zenkit rejected a filter payload; falling back to a client-side scan.")
+            page = (
+                await self.scan_entries(list_id, max_pages=max_pages)
+                if scan
+                else await self.list_entries(
+                    list_id, limit=limit, skip=skip, max_pages=max_pages, truncated_ok=truncated_ok
+                )
+            )
+            return replace(page, filter_mode="scan")
+        if payload is not None:
+            return replace(page, filter_mode="server")
+        return replace(page, filter_mode="scan" if terms else "none")
 
     async def _fetch_page(
         self,
@@ -249,19 +370,22 @@ class ZenkitClient:
 
         status = response.status_code
         if status in {401, 403}:
-            raise ToolError(
+            raise ZenkitHTTPError(
                 f"Zenkit rejected the credentials for {method} {path} (HTTP {status}). "
-                f"Check that {API_KEY_ENV_VAR} is valid and has access to this resource."
+                f"Check that {API_KEY_ENV_VAR} is valid and has access to this resource.",
+                status,
             )
         if status == 404:
-            raise ToolError(
+            raise ZenkitHTTPError(
                 f"Zenkit returned HTTP 404 for {method} {path}: the requested resource does "
-                "not exist. Check the list or entry id and try again."
+                "not exist. Check the list or entry id and try again.",
+                status,
             )
         if response.is_error:
-            raise ToolError(
+            raise ZenkitHTTPError(
                 f"Zenkit returned HTTP {status} for {method} {path}. Retry later or check the "
-                "request parameters."
+                "request parameters.",
+                status,
             )
         if not response.content:
             return None
